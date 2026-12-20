@@ -580,6 +580,22 @@ impl super::PlatformAdapter for DshPlatform {
         })
     }
 
+    fn is_empty_session(&self, session_key: &str) -> bool {
+        let Some((workspace, session_id)) = session_key.split_once('/') else {
+            return false;
+        };
+        if workspace.contains("..") || session_id.contains("..") {
+            return false;
+        }
+        let dir = self.sessions_root().join(workspace).join(session_id);
+        let Some(file) = session_log_path(&dir) else {
+            return false;
+        };
+        super::probe_empty_transcript(&file, || {
+            decode_events(&file).is_ok_and(|events| build_blocks(&events, session_key).is_empty())
+        })
+    }
+
     fn get_session_detail(
         &self,
         session_key: &str,
@@ -965,6 +981,31 @@ mod tests {
         assert!(platform
             .content_search("--E-workspace--/session-test-1", "不存在的词")
             .is_empty());
+
+        fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn session_without_messages_is_empty() {
+        let home = test_home("empty");
+        let dir = home
+            .join("sessions")
+            .join("--E-workspace--")
+            .join("session-stub");
+        fs::create_dir_all(&dir).expect("create session dir");
+        let events = [
+            json!({"type":"session","version":4,"id":"session-stub","createdAt":1700000000000_i64,"cwd":"E:\\workspace"}),
+            json!({"type":"approval/policy","seq":1,"time":1700000001000_i64,"data":{"policy":"never"}}),
+            json!({"type":"sandbox/mode","seq":2,"time":1700000001000_i64,"data":{"mode":"off"}}),
+        ];
+        let text: String = events.iter().map(|event| format!("{event}\n")).collect();
+        let compressed = zstd::stream::encode_all(text.as_bytes(), 3).unwrap();
+        fs::write(dir.join("session.v4.jsonl.zstd"), compressed).expect("write session");
+
+        let platform = DshPlatform::new(home.clone());
+        assert!(platform.is_empty_session("--E-workspace--/session-stub"));
+        assert!(!platform.is_empty_session("--E-workspace--/session-test-1"));
+        assert!(!platform.is_empty_session("--E-workspace--/missing"));
 
         fs::remove_dir_all(&home).ok();
     }

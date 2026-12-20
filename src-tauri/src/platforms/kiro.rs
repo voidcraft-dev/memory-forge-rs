@@ -222,6 +222,17 @@ impl PlatformAdapter for KiroPlatform {
         SessionListResult { total, items }
     }
 
+    fn is_empty_session(&self, session_key: &str) -> bool {
+        let jsonl_path = self.sessions_dir.join(format!("{session_key}.jsonl"));
+        if !jsonl_path.exists() {
+            return true;
+        }
+        super::probe_empty_transcript(&jsonl_path, || {
+            self.blocks(&self.read_jsonl(&jsonl_path), session_key)
+                .is_empty()
+        })
+    }
+
     fn get_session_detail(
         &self,
         session_key: &str,
@@ -393,4 +404,35 @@ fn modified_nanos(path: &Path) -> u128 {
         })
         .map(|d| d.as_nanos())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_with_blank_or_missing_transcript_is_empty() {
+        let home = std::env::temp_dir().join(format!(
+            "memory-forge-kiro-empty-test-{}",
+            std::process::id()
+        ));
+        let sessions = home.join("sessions").join("cli");
+        fs::create_dir_all(&sessions).expect("create sessions dir");
+        fs::write(sessions.join("blank.jsonl"), "").expect("write blank transcript");
+        fs::write(
+            sessions.join("real.jsonl"),
+            concat!(
+                r#"{"version":"v1","kind":"Prompt","data":{"message_id":"m1","content":[{"kind":"text","data":"hello"}]}}"#,
+                "\n"
+            ),
+        )
+        .expect("write real transcript");
+
+        let platform = KiroPlatform::new(home.clone());
+        assert!(platform.is_empty_session("blank"));
+        assert!(platform.is_empty_session("missing"));
+        assert!(!platform.is_empty_session("real"));
+
+        let _ = fs::remove_dir_all(home);
+    }
 }

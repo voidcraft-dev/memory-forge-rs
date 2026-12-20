@@ -27,6 +27,7 @@ const defaultSettings = {
   closeToTrayOnClose: true,
   launchOnStartup: false,
   reduceMotion: false,
+  hideEmptySessions: true,
   claudeHome: null,
   codexHome: null,
   codexProjectRoot: null,

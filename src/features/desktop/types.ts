@@ -17,6 +17,7 @@ export type DesktopSettings = {
   closeToTrayOnClose: boolean;
   launchOnStartup: boolean;
   reduceMotion: boolean;
+  hideEmptySessions: boolean;
   claudeHome: string | null;
   codexHome: string | null;
   codexProjectRoot: string | null;
@@ -138,6 +139,7 @@ export type EditorTarget = {
 export type SessionListResult = {
   total: number;
   items: Session[];
+  hiddenEmpty?: number;
   searchIndex: {
     supported: boolean;
     running: boolean;

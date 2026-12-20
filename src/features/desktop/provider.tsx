@@ -483,6 +483,7 @@ type DesktopContextValue = {
   setCloseToTrayOnClose: (enabled: boolean) => Promise<void>;
   setLaunchOnStartup: (enabled: boolean) => Promise<void>;
   setReduceMotion: (enabled: boolean) => Promise<void>;
+  setHideEmptySessions: (enabled: boolean) => Promise<void>;
 };
 
 const GLOBAL_DESKTOP_CTX_KEY = "__MEMORY_FORGE_DESKTOP_CTX__";
@@ -643,6 +644,8 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
         updateSettings({ launchOnStartup: enabled }),
       setReduceMotion: async (enabled) =>
         updateSettings({ reduceMotion: enabled }),
+      setHideEmptySessions: async (enabled) =>
+        updateSettings({ hideEmptySessions: enabled }),
     }),
     [snapshot, resolvedTheme, loading, saving, notice, error, settings, state, t]
   );

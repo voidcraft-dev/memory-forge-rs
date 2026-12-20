@@ -366,7 +366,8 @@ export function getSessionReadableTitle(
 
 export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
   const navigate = useNavigate();
-  const { t, state, dispatch, snapshot } = useDesktop();
+  const { t, state, dispatch, snapshot, setHideEmptySessions } = useDesktop();
+  const hideEmptySessions = snapshot?.settings.hideEmptySessions ?? true;
   const { startTerminal } = useTerminal();
   const currentPlatform = state.currentPlatform;
   const sessions = state.sessions;
@@ -391,6 +392,7 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
     indexed: 0,
     total: 0,
   });
+  const [hiddenEmpty, setHiddenEmpty] = useState(0);
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
   const [lastClickedIndex, setLastClickedIndex] = useState<number | null>(null);
@@ -543,11 +545,13 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
       let anyRunning = false;
       let indexedSum = 0;
       let totalIdxSum = 0;
+      let hiddenEmptySum = 0;
 
       results.forEach((r, idx) => {
         if (r.status !== "fulfilled") return;
         merged.push(...r.value.items);
         total += r.value.total;
+        hiddenEmptySum += r.value.hiddenEmpty ?? 0;
         cursors[platformsToQueryInAll[idx]] = {
           loaded: r.value.items.length,
           total: r.value.total,
@@ -561,6 +565,7 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
         items: sortByUpdatedDesc(merged),
         cursors,
         total,
+        hiddenEmpty: hiddenEmptySum,
         searchIndex: {
           supported: totalIdxSum > 0,
           running: anyRunning,
@@ -569,7 +574,13 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
         },
       };
     },
-    [currentPlatform, platformsToQueryInAll, searchQuery, showArchived]
+    [
+      currentPlatform,
+      platformsToQueryInAll,
+      searchQuery,
+      showArchived,
+      hideEmptySessions,
+    ]
   );
 
   // Load session list
@@ -585,6 +596,7 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
         dispatch({ type: "setSessions", payload: page.items });
         setTotalCount(page.total);
         setAllCursors(page.cursors);
+        setHiddenEmpty(page.hiddenEmpty ?? 0);
         if (page.searchIndex) setSearchIndex(page.searchIndex);
 
         if (page.items.length > 0 && !selectedSessionKey) {
@@ -600,6 +612,7 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
         dispatch({ type: "setSessions", payload: [] });
         setTotalCount(0);
         setAllCursors({});
+        setHiddenEmpty(0);
       })
       .finally(() => {
         if (!(cancelled || requestId !== requestIdRef.current)) {
@@ -1453,6 +1466,19 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
             indexed: searchIndex.indexed,
             total: searchIndex.total,
           })}
+        </div>
+      )}
+
+      {hiddenEmpty > 0 && (
+        <div className="hud-mono flex items-center justify-between gap-2 border-[var(--line-subtle)] border-b px-2.5 py-1 text-[10px] text-[var(--text-low)]">
+          <span>{t("session.hiddenEmpty", { count: hiddenEmpty })}</span>
+          <button
+            className="underline underline-offset-2 hover:text-[var(--text-hi)]"
+            onClick={() => setHideEmptySessions(false)}
+            type="button"
+          >
+            {t("session.showEmpty")}
+          </button>
         </div>
       )}
 

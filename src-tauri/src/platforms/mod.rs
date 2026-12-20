@@ -25,12 +25,39 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use crate::database::{SessionContentEntry, SessionContentIndex, SessionSummaryCache};
 use crate::settings::AppSettings;
 
 const MAX_IN_MEMORY_SESSION_INDEX_BYTES: usize = 256 * 1024;
 pub const MAX_INDEX_SOURCE_LINE_BYTES: usize = 1024 * 1024;
+const EMPTY_PROBE_MAX_BYTES: u64 = 256 * 1024;
+
+type EmptyProbeStamp = (u64, Option<SystemTime>);
+
+pub(crate) fn probe_empty_transcript(path: &Path, probe: impl FnOnce() -> bool) -> bool {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (EmptyProbeStamp, bool)>>> = OnceLock::new();
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() > EMPTY_PROBE_MAX_BYTES {
+        return false;
+    }
+    let stamp = (meta.len(), meta.modified().ok());
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((cached_stamp, empty)) = cache.lock().ok().and_then(|map| map.get(path).copied()) {
+        if cached_stamp == stamp {
+            return empty;
+        }
+    }
+    let empty = probe();
+    if let Ok(mut map) = cache.lock() {
+        map.insert(path.to_path_buf(), (stamp, empty));
+    }
+    empty
+}
 
 pub const BACKUP_WRITE_PLATFORMS: &[&str] = &[
     "claude",
@@ -224,6 +251,9 @@ pub trait PlatformAdapter: Send + Sync {
         _cache: Option<&SessionSummaryCache<'_>>,
     ) -> Option<SessionListItem> {
         None
+    }
+    fn is_empty_session(&self, _session_key: &str) -> bool {
+        false
     }
     fn get_session_detail(
         &self,

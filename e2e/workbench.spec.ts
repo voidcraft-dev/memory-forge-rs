@@ -342,3 +342,30 @@ test("overflowing tabs get arrows, an all-tabs list and keyboard switching", asy
   await page.keyboard.press("Control+Tab");
   await expect(page.getByText("Question for Codex job 3", { exact: true })).toBeVisible();
 });
+
+test("empty sessions are hidden until the user asks to see them", async ({ page }) => {
+  const seed = buildSeed();
+  const template = seed.sessions.claude[0];
+  for (const key of ["claude-empty-a", "claude-empty-b"]) {
+    seed.sessions.claude.push({
+      ...template,
+      sessionKey: key,
+      sessionId: key,
+      displayTitle: `Stub ${key}`,
+      preview: "",
+      empty: true,
+    });
+  }
+  await openApp(page, seed);
+
+  await expect(rowOf(page, "claude::claude-empty-a")).toHaveCount(0);
+  await expect(page.getByText("2 empty sessions hidden")).toBeVisible();
+
+  await page.getByRole("button", { name: "Show", exact: true }).click();
+  await expect(rowOf(page, "claude::claude-empty-a")).toBeVisible();
+  await expect(rowOf(page, "claude::claude-empty-b")).toBeVisible();
+  await expect(page.getByText("2 empty sessions hidden")).toHaveCount(0);
+
+  const saves = await mockCalls(page, "app_settings_set");
+  expect(saves.at(-1)?.args).toMatchObject({ patch: { hideEmptySessions: false } });
+});

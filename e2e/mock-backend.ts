@@ -13,6 +13,7 @@ type MockSession = {
   cwd: string;
   editable: boolean;
   favorite: boolean;
+  empty?: boolean;
 };
 
 type MockBlock = {
@@ -162,6 +163,7 @@ export function buildSeed(overrides: Partial<MockSeed> = {}): MockSeed {
     closeToTrayOnClose: true,
     launchOnStartup: false,
     reduceMotion: true,
+    hideEmptySessions: true,
     claudeHome: null,
     codexHome: null,
     codexProjectRoot: null,
@@ -287,13 +289,23 @@ function mockBackendScript(seed: MockSeed) {
     list_editor_targets: () => [],
     session_list: (args) => {
       const query = typeof args.query === "string" ? args.query.toLowerCase() : "";
-      const list = (store.sessions[String(args.platform)] ?? [])
-        .filter((s) => Boolean(store.archived[keyOf(s.platform, s.sessionKey)]) === Boolean(args.showArchived))
-        .filter((s) => !query || `${s.displayTitle} ${s.preview}`.toLowerCase().includes(query));
+      const hideEmpty =
+        Boolean((store.snapshot.settings as Record<string, unknown>).hideEmptySessions) &&
+        !args.showArchived;
+      const visible = (store.sessions[String(args.platform)] ?? []).filter(
+        (s) => Boolean(store.archived[keyOf(s.platform, s.sessionKey)]) === Boolean(args.showArchived)
+      );
+      const kept = visible.filter(
+        (s) => !(hideEmpty && s.empty && !store.favorites[keyOf(s.platform, s.sessionKey)])
+      );
+      const list = kept.filter(
+        (s) => !query || `${s.displayTitle} ${s.preview}`.toLowerCase().includes(query)
+      );
       const offset = Number(args.offset ?? 0);
       const limit = Number(args.limit ?? 60);
       return {
         total: list.length,
+        hiddenEmpty: visible.length - kept.length,
         items: list.slice(offset, offset + limit).map((s) => ({
           ...s,
           favorite: Boolean(store.favorites[keyOf(s.platform, s.sessionKey)]),

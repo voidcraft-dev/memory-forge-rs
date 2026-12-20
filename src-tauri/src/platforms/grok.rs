@@ -12,9 +12,9 @@ use crate::database::{SessionContentEntry, SessionContentIndex, SessionSummaryCa
 
 use super::safe_write::JsonlEditor;
 use super::{
-    build_commands, content_entries_to_matches, tool_text_from_value, ContentMatch,
-    PlatformAdapter, SessionDetail, SessionKey, SessionListItem, SessionListResult, TimelineBlock,
-    ToolCallBlock,
+    build_commands, content_entries_to_matches, probe_empty_transcript, tool_text_from_value,
+    ContentMatch, PlatformAdapter, SessionDetail, SessionKey, SessionListItem, SessionListResult,
+    TimelineBlock, ToolCallBlock,
 };
 
 pub struct GrokPlatform {
@@ -432,6 +432,17 @@ impl PlatformAdapter for GrokPlatform {
         _cache: Option<&SessionSummaryCache<'_>>,
     ) -> Option<SessionListItem> {
         self.list_item(session_key, alias_map)
+    }
+
+    fn is_empty_session(&self, session_key: &str) -> bool {
+        let Some(session_dir) = self.dir_for_key(session_key) else {
+            return false;
+        };
+        let history = session_dir.join("chat_history.jsonl");
+        probe_empty_transcript(&history, || {
+            Self::read_chat_history(&history)
+                .is_ok_and(|entries| Self::blocks_for_entries(&entries, session_key).is_empty())
+        })
     }
 
     fn get_session_detail(
@@ -940,5 +951,49 @@ mod tests {
             .as_deref(),
             Some("run report")
         );
+    }
+
+    #[test]
+    fn session_with_only_system_and_synthetic_entries_is_empty() {
+        let root = std::env::temp_dir().join(format!(
+            "memory-forge-grok-empty-test-{}",
+            std::process::id()
+        ));
+        let workspace = root.join("sessions").join("C%3A%5Cwork");
+        let write = |id: &str, chat: &str| {
+            let dir = workspace.join(id);
+            fs::create_dir_all(&dir).expect("create session dir");
+            fs::write(
+                dir.join("summary.json"),
+                format!(r#"{{"info":{{"id":"{id}","cwd":"C:\\work"}},"num_messages":0}}"#),
+            )
+            .expect("write summary");
+            fs::write(dir.join("chat_history.jsonl"), chat).expect("write chat");
+        };
+        write(
+            "stub",
+            concat!(
+                r#"{"type":"system","content":"You are Grok."}"#,
+                "\n",
+                r#"{"type":"user","content":"<user_info>windows</user_info>","synthetic_reason":"context"}"#,
+                "\n"
+            ),
+        );
+        write(
+            "real",
+            concat!(
+                r#"{"type":"system","content":"You are Grok."}"#,
+                "\n",
+                r#"{"type":"user","content":"Please fix it","prompt_index":0}"#,
+                "\n"
+            ),
+        );
+
+        let adapter = GrokPlatform::new(root.clone());
+        assert!(adapter.is_empty_session("C%3A%5Cwork::stub"));
+        assert!(!adapter.is_empty_session("C%3A%5Cwork::real"));
+        assert!(!adapter.is_empty_session("C%3A%5Cwork::missing"));
+
+        let _ = fs::remove_dir_all(root);
     }
 }

@@ -19,6 +19,8 @@ pub struct AppSettings {
     pub close_to_tray_on_close: bool,
     pub launch_on_startup: bool,
     pub reduce_motion: bool,
+    #[serde(default = "default_hide_empty_sessions")]
+    pub hide_empty_sessions: bool,
     #[serde(default)]
     pub claude_home: Option<String>,
     #[serde(default)]
@@ -69,6 +71,10 @@ pub struct AppSettings {
     pub visible_platforms: Vec<String>,
     #[serde(default)]
     pub navigation_items: Option<Vec<String>>,
+}
+
+fn default_hide_empty_sessions() -> bool {
+    true
 }
 
 fn default_visible_platforms() -> Vec<String> {
@@ -159,6 +165,7 @@ impl Default for AppSettings {
             close_to_tray_on_close: true,
             launch_on_startup: false,
             reduce_motion: false,
+            hide_empty_sessions: default_hide_empty_sessions(),
             claude_home: None,
             codex_home: None,
             codex_project_root: None,
@@ -196,6 +203,7 @@ pub struct AppSettingsPatch {
     pub close_to_tray_on_close: Option<bool>,
     pub launch_on_startup: Option<bool>,
     pub reduce_motion: Option<bool>,
+    pub hide_empty_sessions: Option<bool>,
     pub claude_home: Option<Option<String>>,
     pub codex_home: Option<Option<String>>,
     pub codex_project_root: Option<Option<String>>,
@@ -328,6 +336,10 @@ pub fn update_settings(
 
     if let Some(reduce_motion) = patch.reduce_motion {
         settings.reduce_motion = reduce_motion;
+    }
+
+    if let Some(hide_empty_sessions) = patch.hide_empty_sessions {
+        settings.hide_empty_sessions = hide_empty_sessions;
     }
 
     if let Some(claude_home) = patch.claude_home {

@@ -53,6 +53,8 @@ export type MessageKey =
   | "launchOnStartupDesc"
   | "reduceMotion"
   | "reduceMotionDesc"
+  | "hideEmptySessions"
+  | "hideEmptySessionsDesc"
   | "terminalSection"
   | "terminalSectionDesc"
   | "preferredTerminal"
@@ -141,6 +143,8 @@ export type MessageKey =
   | "session.search"
   | "session.searchIndexing"
   | "session.searchIndexIncomplete"
+  | "session.hiddenEmpty"
+  | "session.showEmpty"
   | "session.noSessions"
   | "session.justNow"
   | "session.hoursAgo"
@@ -580,6 +584,8 @@ const messages: Record<LocaleId, Record<MessageKey, string>> = {
     launchOnStartupDesc: "让应用跟随系统启动。",
     reduceMotion: "减少动画",
     reduceMotionDesc: "对低性能设备更友好。",
+    hideEmptySessions: "隐藏空会话",
+    hideEmptySessionsDesc: "已收藏或重命名的会话仍会显示。",
     terminalSection: "首选终端",
     terminalSectionDesc: "恢复会话时使用的终端应用。",
     preferredTerminal: "终端应用",
@@ -664,6 +670,8 @@ const messages: Record<LocaleId, Record<MessageKey, string>> = {
     "session.search": "搜索会话...",
     "session.searchIndexing": "正在后台建立搜索索引（{indexed}/{total}），当前结果可能不完整",
     "session.searchIndexIncomplete": "搜索索引尚未完成，当前结果可能不完整",
+    "session.hiddenEmpty": "已隐藏 {count} 个空会话",
+    "session.showEmpty": "显示",
     "session.noSessions": "暂无会话",
     "session.justNow": "刚刚",
     "session.hoursAgo": "{count} 小时前",
@@ -1100,6 +1108,8 @@ const messages: Record<LocaleId, Record<MessageKey, string>> = {
     launchOnStartupDesc: "Let the app follow system startup.",
     reduceMotion: "Reduce motion",
     reduceMotionDesc: "Better for lower-powered machines.",
+    hideEmptySessions: "Hide empty sessions",
+    hideEmptySessionsDesc: "Starred or renamed sessions stay visible.",
     terminalSection: "Preferred Terminal",
     terminalSectionDesc: "Terminal app used when resuming sessions.",
     preferredTerminal: "Terminal app",
@@ -1184,6 +1194,8 @@ const messages: Record<LocaleId, Record<MessageKey, string>> = {
     "session.search": "Search sessions...",
     "session.searchIndexing": "Building search index in background ({indexed}/{total}); results may be incomplete",
     "session.searchIndexIncomplete": "Search index is not complete; results may be incomplete",
+    "session.hiddenEmpty": "{count} empty sessions hidden",
+    "session.showEmpty": "Show",
     "session.noSessions": "No sessions",
     "session.justNow": "Just now",
     "session.hoursAgo": "{count}h ago",

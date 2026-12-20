@@ -85,6 +85,7 @@ export default function SettingsPage() {
     setCloseToTrayOnClose,
     setLaunchOnStartup,
     setReduceMotion,
+    setHideEmptySessions,
     updateSettings,
   } = useDesktop();
   const [draggingPlatformId, setDraggingPlatformId] = useState<string | null>(
@@ -306,6 +307,12 @@ export default function SettingsPage() {
               desc={t("reduceMotionDesc")}
               label={t("reduceMotion")}
               onToggle={setReduceMotion}
+            />
+            <HudToggleRow
+              checked={snapshot.settings.hideEmptySessions}
+              desc={t("hideEmptySessionsDesc")}
+              label={t("hideEmptySessions")}
+              onToggle={setHideEmptySessions}
             />
           </div>
         </section>

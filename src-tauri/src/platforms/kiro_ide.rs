@@ -894,6 +894,23 @@ impl PlatformAdapter for KiroIdePlatform {
         SessionListResult { total, items }
     }
 
+    fn is_empty_session(&self, session_key: &str) -> bool {
+        let Some((workspace_key, session_id)) = Self::parse_session_key(session_key) else {
+            return false;
+        };
+        let dir = self.new_session_dir(workspace_key, session_id);
+        if !dir.is_dir() {
+            return false;
+        }
+        let messages = dir.join("messages.jsonl");
+        if !messages.exists() {
+            return true;
+        }
+        super::probe_empty_transcript(&messages, || {
+            build_new_layout_blocks(session_key, &messages).is_empty()
+        })
+    }
+
     fn get_session_detail(
         &self,
         session_key: &str,
@@ -2472,5 +2489,39 @@ mod tests {
         fs::remove_dir_all(&root).ok();
 
         assert_eq!(preview, "第一条消息");
+    }
+
+    #[test]
+    fn new_layout_session_without_messages_is_empty() {
+        let root = test_root("empty-session");
+        let workspace = root.join("sessions").join("ws1");
+        let stub = workspace.join("sess_stub");
+        let blank = workspace.join("sess_blank");
+        let real = workspace.join("sess_real");
+        for dir in [&stub, &blank, &real] {
+            fs::create_dir_all(dir).expect("create session dir");
+            fs::write(dir.join("session.json"), r#"{"title":"New Session"}"#)
+                .expect("write session.json");
+        }
+        fs::write(blank.join("messages.jsonl"), "").expect("write blank messages");
+        write_messages_jsonl(
+            &real.join("messages.jsonl"),
+            &[json!({
+                "id": "u1",
+                "payload": { "type": "user", "content": "第一条消息" }
+            })],
+        );
+
+        let platform = KiroIdePlatform::new(root.clone(), None);
+        let stub_empty = platform.is_empty_session("ws1::sess_stub");
+        let blank_empty = platform.is_empty_session("ws1::sess_blank");
+        let real_empty = platform.is_empty_session("ws1::sess_real");
+        let legacy_empty = platform.is_empty_session("ws1::legacy-only");
+        fs::remove_dir_all(&root).ok();
+
+        assert!(stub_empty);
+        assert!(blank_empty);
+        assert!(!real_empty);
+        assert!(!legacy_empty);
     }
 }
