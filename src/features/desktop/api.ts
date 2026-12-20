@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   BatchEraseResult,
+  CodexMetadata,
   DashboardSummary,
   DesktopSettingsPatch,
   DesktopSnapshot,
@@ -358,13 +359,26 @@ export const api = {
   // Sessions
   async getSessions(platform: string, q: string = "", limit?: number, offset?: number, showArchived?: boolean): Promise<SessionListResult> {
     if (isTauriRuntime()) {
-      return invoke<SessionListResult>("session_list", {
+      const { codexMetadata, ...page } = await invoke<
+        SessionListResult & { codexMetadata?: Record<string, CodexMetadata> }
+      >("session_list", {
         platform,
         query: q || null,
         limit: limit ?? null,
         offset: offset ?? null,
         showArchived: showArchived ?? false,
       });
+      if (platform === "codex" && codexMetadata) {
+        const attach = (item: Session) => {
+          const metadata = codexMetadata[item.sessionKey];
+          if (metadata) {
+            item.codexMetadata = metadata;
+          }
+          item.agentGroup?.children?.forEach(attach);
+        };
+        page.items.forEach(attach);
+      }
+      return page;
     }
     const params = q ? `?q=${encodeURIComponent(q)}` : "";
     const items = await fetchJSON<Session[]>(`${API_BASE}/platforms/${platform}/sessions${params}`);

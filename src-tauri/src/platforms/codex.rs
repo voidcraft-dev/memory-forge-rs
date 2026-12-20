@@ -21,6 +21,8 @@ use super::{
     TimelineBlock, ToolCallBlock, MAX_INDEX_SOURCE_LINE_BYTES,
 };
 
+pub(crate) mod metadata;
+
 pub struct CodexPlatform {
     sessions_root: PathBuf,
     project_root: Option<PathBuf>,
@@ -893,7 +895,9 @@ impl PlatformAdapter for CodexPlatform {
             session_key: session_key.to_string(),
             session_id: thread_id.clone(),
             title: if alias.is_empty() {
-                thread_id.clone()
+                self.sessions_root.parent()
+                    .and_then(|home| metadata::title(home, &thread_id, session_key))
+                    .unwrap_or_else(|| thread_id.clone())
             } else {
                 alias.clone()
             },

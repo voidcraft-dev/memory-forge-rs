@@ -84,7 +84,14 @@ export type ToolCallBlock = {
   sourceMeta: Record<string, unknown>;
 };
 
+export interface CodexMetadata {
+  projectId: string | null;
+  projectName: string | null;
+  title: string | null;
+}
+
 export type Session = {
+  codexMetadata?: CodexMetadata;
   platform: string;
   sessionKey: string;
   sessionId: string;

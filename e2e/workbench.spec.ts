@@ -369,3 +369,32 @@ test("empty sessions are hidden until the user asks to see them", async ({ page 
   const saves = await mockCalls(page, "app_settings_set");
   expect(saves.at(-1)?.args).toMatchObject({ patch: { hideEmptySessions: false } });
 });
+
+test("Codex project IDs separate identical names and clearing an alias restores the native title", async ({ page }) => {
+  const seed = buildSeed();
+  const title = "/Native title";
+  const projectName = "Design team";
+  seed.codexMetadata = {
+    "codex-0": { title, projectId: "one", projectName },
+    "codex-1": { title: "Planning", projectId: "two", projectName },
+  };
+  const first = seed.sessions.codex[0];
+  first.aliasTitle = first.displayTitle = "Local alias";
+  const detail = seed.details["codex::codex-0"];
+  detail.aliasTitle = detail.title = first.aliasTitle;
+  await openApp(page, seed);
+  const groups = page.getByText(projectName, { exact: true });
+  await expect(groups).toHaveCount(2);
+  const row = rowOf(page, "codex::codex-0");
+  await expect(row).toContainText("Local alias");
+  await expect(rowOf(page, "codex::codex-1")).toContainText("Planning");
+  await openSession(page, "codex::codex-0", "Question for Codex job 0");
+  const heading = page.locator('button[title*="ID: codex-0"]');
+  await expect(heading).toContainText("Local alias");
+  await heading.click();
+  const input = page.locator("input:focus");
+  await input.fill("");
+  await input.press("Enter");
+  await expect(heading).toContainText(title);
+  await expect(row).toContainText(title);
+});

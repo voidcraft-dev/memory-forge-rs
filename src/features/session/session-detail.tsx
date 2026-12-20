@@ -716,10 +716,18 @@ export function SessionDetail() {
     );
   }
 
+  const listedSession = sessions.find(
+    (s) => s.platform === activePlatform && s.sessionKey === sessionDetail.sessionKey
+  );
+  const nativeTitle = listedSession?.codexMetadata?.title;
   const handleSaveAlias = async (newVal: string) => {
     try {
       await api.setAlias(activePlatform, sessionDetail.sessionKey, newVal);
-      const newTitle = newVal || sessionDetail.title || sessionDetail.sessionId;
+      const newTitle =
+        newVal ||
+        nativeTitle ||
+        (activePlatform === "codex" ? sessionDetail.sessionId : sessionDetail.title) ||
+        sessionDetail.sessionId;
       dispatch({
         type: "setSessionDetail",
         payload: { ...sessionDetail, aliasTitle: newVal, title: newTitle },
@@ -1419,9 +1427,7 @@ export function SessionDetail() {
   const detailLoading =
     Boolean(selectedSessionKey) &&
     selectedSessionKey !== sessionDetail.sessionKey;
-  const isStarred = sessions.find(
-    (s) => s.sessionKey === sessionDetail.sessionKey
-  )?.favorite;
+  const isStarred = listedSession?.favorite;
   const resumeCommand = sessionDetail.commands?.resume;
   const forkCommand = sessionDetail.commands?.fork;
 
@@ -1509,7 +1515,7 @@ export function SessionDetail() {
             >
               <span className="truncate text-[13.5px] font-bold text-[var(--text-hi)]">
                 {sessionDetail.aliasTitle ||
-                  (!isUuidLikeTitle(sessionDetail.title)
+                  (nativeTitle === sessionDetail.title || !isUuidLikeTitle(sessionDetail.title)
                     ? sessionDetail.title
                     : cleanHumanPreview(
                         blocks.find((b) => b.role === "user")?.content

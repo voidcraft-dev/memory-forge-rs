@@ -39,6 +39,11 @@ type MockDetail = {
 };
 
 export type MockSeed = {
+  codexMetadata?: Record<string, {
+    title: string | null;
+    projectId: string | null;
+    projectName: string | null;
+  }>;
   snapshot: Record<string, unknown>;
   sessions: Record<string, MockSession[]>;
   details: Record<string, MockDetail>;
@@ -304,6 +309,7 @@ function mockBackendScript(seed: MockSeed) {
       const offset = Number(args.offset ?? 0);
       const limit = Number(args.limit ?? 60);
       return {
+        codexMetadata: args.platform === "codex" ? store.codexMetadata : undefined,
         total: list.length,
         hiddenEmpty: visible.length - kept.length,
         items: list.slice(offset, offset + limit).map((s) => ({

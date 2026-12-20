@@ -529,6 +529,15 @@ pub fn tool_text_from_str(value: &str, max_chars: usize) -> Option<String> {
     ))
 }
 
+pub(crate) fn codex_home(settings: &AppSettings) -> Option<PathBuf> {
+    settings
+        .codex_home
+        .as_ref()
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
+        .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))
+}
+
 pub fn get_adapter(
     platform: &str,
     settings: &AppSettings,
@@ -544,12 +553,7 @@ pub fn get_adapter(
             Ok(Box::new(claude::ClaudePlatform::new(path)))
         }
         "codex" => {
-            let path = settings
-                .codex_home
-                .as_ref()
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
-                .unwrap_or_else(|| home.join(".codex"));
+            let path = codex_home(settings).ok_or("Cannot determine Codex home")?;
             let project_root = settings.codex_project_root.as_ref().map(PathBuf::from);
             Ok(Box::new(codex::CodexPlatform::new(path, project_root)))
         }
