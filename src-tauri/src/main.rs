@@ -5,6 +5,8 @@ mod database;
 mod editor_targets;
 mod embedded_terminal;
 mod platforms;
+#[cfg(test)]
+mod real_data_audit;
 mod session_service;
 mod session_transfer;
 mod settings;

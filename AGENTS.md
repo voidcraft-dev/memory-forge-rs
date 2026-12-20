@@ -22,6 +22,7 @@ git -c user.name="VoidCraft" -c user.email="246403070+voidcraft-dev@users.norepl
 - 前端类型检查：`npm run typecheck`
 - 前端界面回归：`npm run test:e2e`（Playwright 驱动本机 Edge，`e2e/mock-backend.ts` 模拟全部 Tauri 命令，不碰真实会话；另起 1431 端口，可与 `tauri dev` 同时跑。没有 Edge 时设 `E2E_BROWSER_CHANNEL=chromium` 并先 `npx playwright install chromium`）
 - 开发运行（Tauri 桌面窗口）：`npm run tauri dev`
+- 真实数据只读审计：`cargo test --manifest-path src-tauri/Cargo.toml real_data_audit -- --ignored --nocapture`（用本机真实会话把所有适配器的列表和详情跑一遍，只打印数量和报错，不打印会话内容；`MF_AUDIT_PLATFORM=grok` 只跑一个平台，`MF_AUDIT_DETAILS=400` 调整每个平台抽样的会话数。某平台 `failed` / `panicked` 不为 0 或 `empty` 突然变多，多半是上游格式变了）
 
 ## 发版
 
