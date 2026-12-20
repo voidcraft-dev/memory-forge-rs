@@ -727,6 +727,10 @@ pub fn init_tables(conn: &Connection) -> SqlResult<()> {
         "ALTER TABLE session_content_index_meta ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 1",
         [],
     );
+    let _ = conn.execute(
+        "ALTER TABLE session_content_index ADD COLUMN search_text_lower TEXT NOT NULL DEFAULT ''",
+        [],
+    );
     ensure_builtin_prompts(conn)?;
     Ok(())
 }
@@ -1211,6 +1215,60 @@ mod tests {
             modified_at: "100".to_string(),
         };
         assert!(cache.get("codex", "session.jsonl", &changed).is_none());
+    }
+
+    #[test]
+    fn content_index_created_by_an_older_version_is_upgraded_in_place() {
+        let conn = Connection::open_in_memory().expect("sqlite memory");
+        conn.execute_batch(
+            "CREATE TABLE session_content_index_meta (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                platform TEXT NOT NULL,
+                session_key TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                modified_at TEXT NOT NULL,
+                indexed_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(platform, session_key)
+             );
+             CREATE TABLE session_content_index (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                platform TEXT NOT NULL,
+                session_key TEXT NOT NULL,
+                match_index INTEGER NOT NULL,
+                role TEXT NOT NULL DEFAULT '',
+                texts_json TEXT NOT NULL DEFAULT '[]'
+             );
+             INSERT INTO session_content_index_meta (platform, session_key, file_size, modified_at)
+                VALUES ('codex', 'stale.jsonl', 1, '1');
+             INSERT INTO session_content_index (platform, session_key, match_index, role, texts_json)
+                VALUES ('codex', 'stale.jsonl', 0, 'user', '[\"old needle\"]');",
+        )
+        .expect("old schema");
+        init_tables(&conn).expect("init tables");
+        let conn = Mutex::new(conn);
+        let index = SessionContentIndex::new(&conn);
+
+        let fingerprint = SessionSummaryFingerprint {
+            file_size: 42,
+            modified_at: "100".to_string(),
+        };
+        index
+            .replace(
+                "codex",
+                "session.jsonl",
+                &fingerprint,
+                &[SessionContentEntry::any_text(
+                    0,
+                    "user",
+                    vec!["fresh NEEDLE".to_string()],
+                )],
+            )
+            .expect("index a session on the upgraded table");
+
+        let hits = index
+            .search_platform("codex", "needle", 5)
+            .expect("search the upgraded table");
+        assert_eq!(hits.keys().collect::<Vec<_>>(), ["session.jsonl"]);
     }
 
     #[test]
