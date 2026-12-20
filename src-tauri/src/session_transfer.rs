@@ -8,6 +8,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::platforms;
+use crate::platforms::codex::CodexRollout;
 use crate::settings::AppSettings;
 
 const SUPPORTED_PLATFORMS: [&str; 3] = ["claude", "codex", "pi"];
@@ -77,9 +78,17 @@ pub fn export_raw_jsonl(
 ) -> Result<RawJsonlExportResult, String> {
     ensure_supported(platform)?;
     let root = platform_root(settings, platform)?;
-    let source = source_path(&root, platform, session_key)?;
+    let compressed = (platform == "codex")
+        .then(|| CodexRollout::resolve(session_key))
+        .flatten()
+        .filter(|rollout| rollout.compressed);
+    let source = match &compressed {
+        Some(rollout) => rollout.path.clone(),
+        None => source_path(&root, platform, session_key)?,
+    };
     ensure_existing_path_within(&source, &root)?;
-    if source.extension().and_then(|value| value.to_str()) != Some("jsonl") {
+    if compressed.is_none() && source.extension().and_then(|value| value.to_str()) != Some("jsonl")
+    {
         return Err("The selected session is not backed by a JSONL file".to_string());
     }
 
@@ -87,13 +96,21 @@ pub fn export_raw_jsonl(
     if output.as_os_str().is_empty() {
         return Err("Output path is empty".to_string());
     }
-    let bytes = fs::copy(&source, &output).map_err(|error| {
+    let export_error = |error: std::io::Error| {
         format!(
             "failed to export '{}' to '{}': {error}",
             source.display(),
             output.display()
         )
-    })?;
+    };
+    let bytes = match &compressed {
+        Some(rollout) => {
+            let text = rollout.read_text().map_err(export_error)?;
+            fs::write(&output, &text).map_err(export_error)?;
+            text.len() as u64
+        }
+        None => fs::copy(&source, &output).map_err(export_error)?,
+    };
 
     Ok(RawJsonlExportResult {
         platform: platform.to_string(),
@@ -721,5 +738,32 @@ mod tests {
         assert!(Path::new(&third.target_path).is_file());
 
         fs::remove_dir_all(temp).expect("remove temp dir");
+    }
+
+    #[test]
+    fn codex_export_writes_compressed_rollout_as_plain_jsonl() {
+        let temp = std::env::temp_dir().join(format!("memory-forge-transfer-{}", Uuid::new_v4()));
+        let sessions = temp.join("codex-home").join("sessions").join("2026");
+        fs::create_dir_all(&sessions).expect("create sessions dir");
+        let text = "{\"payload\":{\"type\":\"session_meta\",\"id\":\"x1\"}}\n";
+        fs::write(
+            sessions.join("rollout-x1.jsonl.zst"),
+            zstd::bulk::compress(text.as_bytes(), 3).expect("compress"),
+        )
+        .expect("write compressed rollout");
+        let settings = AppSettings {
+            codex_home: Some(temp.join("codex-home").to_string_lossy().into_owned()),
+            ..AppSettings::default()
+        };
+        let session_key = sessions.join("rollout-x1.jsonl").to_string_lossy().into_owned();
+        let output = temp.join("exported.jsonl");
+
+        let result = export_raw_jsonl(&settings, "codex", &session_key, &output.to_string_lossy())
+            .expect("export compressed rollout");
+        let exported = fs::read_to_string(&output).expect("read export");
+        fs::remove_dir_all(&temp).ok();
+
+        assert_eq!(exported, text);
+        assert_eq!(result.bytes, text.len() as u64);
     }
 }

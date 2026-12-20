@@ -385,10 +385,16 @@ pub fn push_bounded_index_entry(
 pub fn visit_bounded_jsonl_lines(
     path: &std::path::Path,
     max_line_bytes: usize,
+    visitor: impl FnMut(&[u8]) -> bool,
+) -> io::Result<()> {
+    visit_bounded_jsonl_reader(BufReader::new(File::open(path)?), max_line_bytes, visitor)
+}
+
+pub fn visit_bounded_jsonl_reader(
+    mut reader: impl BufRead,
+    max_line_bytes: usize,
     mut visitor: impl FnMut(&[u8]) -> bool,
 ) -> io::Result<()> {
-    let file = File::open(path)?;
-    let mut reader = BufReader::new(file);
     let mut line = Vec::new();
     let mut oversized = false;
 

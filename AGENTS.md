@@ -42,6 +42,13 @@ Actions 不可用时改为本地打包（仅 Windows）：
 
 参考 `feat: 新增 CodeBuddy 会话适配器`（f3b8cbd）改动的文件清单：`src-tauri/src/platforms/<name>.rs`、`platforms/mod.rs`（`get_adapter` 与 `build_commands`）、`settings.rs`、`session_service.rs`（`DASHBOARD_PLATFORM_NAMES`）、`terminal.rs`（命令白名单），以及前端 `types.ts`、`api.ts`、`i18n.ts`、`settings.tsx`、`dashboard.tsx`、`shell-layout.tsx`、`session-list.tsx`、`terminal-sessions.tsx`、`new-session-dialog.tsx`、README。
 
+## Codex 压缩会话
+
+- Codex 会把不再写入的 rollout 压缩成 `<名字>.jsonl.zst`（标准 zstd 单帧，帧头带原始长度，无校验和、无字典），当月之前的会话基本都是这种。
+- 会话 key 始终是不带 `.zst` 的 `.jsonl` 路径（`CodexRollout::resolve` 负责找到实际文件），这样会话被压缩前后别名、收藏、归档和修改记录不会丢。Codex 自己的 `state_*.sqlite` 也大多这样记路径。
+- 同名的 `.jsonl` 和 `.jsonl.zst` 同时存在时只认 `.jsonl`（压缩进行中，Codex 仍在写它）。
+- `thread_history_*.sqlite` 里的字节偏移按解压后的内容计算，所以压缩会话的编辑同步逻辑与普通会话相同；写回时用 `zstd::bulk::compress` 保持帧头带原始长度。
+
 ## 编辑与校验注意
 
 - `src/` 下源码是 CRLF 换行（`core.autocrlf=true`），改文件时保持 CRLF；Git Bash 里的 `sed -i` 会把整文件转成 LF，别用。

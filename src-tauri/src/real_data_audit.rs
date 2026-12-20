@@ -45,6 +45,12 @@ fn real_data_audit() {
         };
         let list_ms = started.elapsed().as_millis();
         let started = Instant::now();
+        let key_count = adapter.list_session_keys().map_or(0, |keys| keys.len());
+        let keys_cold_ms = started.elapsed().as_millis();
+        let started = Instant::now();
+        let _ = adapter.list_session_keys();
+        let keys_warm_ms = started.elapsed().as_millis();
+        let started = Instant::now();
         let stubs = list
             .items
             .iter()
@@ -100,7 +106,7 @@ fn real_data_audit() {
             }
         }
         println!(
-            "{platform:13} total={} listed={} list_ms={list_ms} stubs={stubs} probe_ms={probe_ms} no_title={no_title} bad_time={bad_time} | sampled={} failed={failed} panicked={panicked} empty={empty} blocks={blocks} editable={editable} tools={tools} slowest_ms={slowest} roles={roles:?}",
+            "{platform:13} total={} listed={} list_ms={list_ms} keys={key_count} keys_ms={keys_cold_ms}/{keys_warm_ms} stubs={stubs} probe_ms={probe_ms} no_title={no_title} bad_time={bad_time} | sampled={} failed={failed} panicked={panicked} empty={empty} blocks={blocks} editable={editable} tools={tools} slowest_ms={slowest} roles={roles:?}",
             list.total,
             list.items.len(),
             indices.len(),

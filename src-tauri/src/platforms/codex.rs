@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use rusqlite::{params, Connection, OpenFlags};
@@ -9,12 +10,13 @@ use serde_json::{json, Value};
 
 use crate::database::{
     CachedSessionSummary, SessionContentEntry, SessionContentIndex, SessionSummaryCache,
+    SessionSummaryFingerprint,
 };
 
-use super::safe_write::{splice_changed_strings, JsonlEditor, LineChange};
+use super::safe_write::{splice_changed_strings, JsonlEditor, LineChange, SourceSnapshot};
 use super::{
     build_commands, content_entries_to_matches, push_bounded_index_entry, tool_text_from_str,
-    tool_text_from_value, visit_bounded_jsonl_lines, ContentMatch, PlatformAdapter,
+    tool_text_from_value, visit_bounded_jsonl_reader, ContentMatch, PlatformAdapter,
     SessionAgentGroup, SessionDetail, SessionKey, SessionListItem, SessionListResult,
     TimelineBlock, ToolCallBlock, MAX_INDEX_SOURCE_LINE_BYTES,
 };
@@ -41,12 +43,84 @@ struct CodexAgentMetadata {
     path: Option<String>,
 }
 
+#[derive(Clone)]
+struct KeyScan {
+    len: u64,
+    modified: u128,
+    session_id: String,
+    parent_session_id: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 struct CodexTextPart {
     content_index: usize,
     field_name: String,
     content_type: String,
     text: String,
+}
+
+const ROLLOUT_SUFFIX: &str = ".jsonl";
+const COMPRESSED_SUFFIX: &str = ".zst";
+const COMPRESSION_LEVEL: i32 = 3;
+
+#[derive(Debug, Clone)]
+pub(crate) struct CodexRollout {
+    pub(crate) path: PathBuf,
+    pub(crate) compressed: bool,
+}
+
+impl CodexRollout {
+    pub(crate) fn resolve(session_key: &str) -> Option<Self> {
+        let plain = PathBuf::from(session_key);
+        if plain.is_file() {
+            return Some(Self {
+                path: plain,
+                compressed: false,
+            });
+        }
+        let compressed = PathBuf::from(format!("{session_key}{COMPRESSED_SUFFIX}"));
+        compressed.is_file().then_some(Self {
+            path: compressed,
+            compressed: true,
+        })
+    }
+
+    fn session_key(&self) -> String {
+        let key = encode_path_key(&self.path);
+        match key.strip_suffix(COMPRESSED_SUFFIX) {
+            Some(plain) if self.compressed => plain.to_string(),
+            _ => key,
+        }
+    }
+
+    fn stem(&self) -> String {
+        let name = self
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("unknown");
+        let name = if self.compressed {
+            name.strip_suffix(COMPRESSED_SUFFIX).unwrap_or(name)
+        } else {
+            name
+        };
+        name.strip_suffix(ROLLOUT_SUFFIX).unwrap_or(name).to_string()
+    }
+
+    fn open(&self) -> io::Result<Box<dyn BufRead>> {
+        let file = File::open(&self.path)?;
+        Ok(if self.compressed {
+            Box::new(BufReader::new(zstd::stream::read::Decoder::new(file)?))
+        } else {
+            Box::new(BufReader::new(file))
+        })
+    }
+
+    pub(crate) fn read_text(&self) -> io::Result<String> {
+        let mut text = String::new();
+        self.open()?.read_to_string(&mut text)?;
+        Ok(text)
+    }
 }
 
 impl CodexPlatform {
@@ -57,20 +131,16 @@ impl CodexPlatform {
         }
     }
 
-    fn read_jsonl(&self, path: &Path) -> Vec<Value> {
-        let raw = fs::read_to_string(path).unwrap_or_default();
+    fn read_jsonl(&self, rollout: &CodexRollout) -> Vec<Value> {
+        let raw = rollout.read_text().unwrap_or_default();
         raw.lines()
             .filter(|line| !line.trim().is_empty())
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
             .collect()
     }
 
-    fn scan_summary(&self, path: &Path) -> SummaryData {
-        let mut session_id = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("unknown")
-            .to_string();
+    fn scan_summary(&self, rollout: &CodexRollout) -> SummaryData {
+        let mut session_id = rollout.stem();
         let mut cwd = String::new();
         let mut preview = String::new();
         let mut agent = None;
@@ -78,7 +148,7 @@ impl CodexPlatform {
         let mut parsed_lines = 0usize;
         let mut found_session_id = false;
 
-        let Ok(file) = File::open(path) else {
+        let Ok(reader) = rollout.open() else {
             return SummaryData {
                 session_id,
                 cwd,
@@ -86,10 +156,13 @@ impl CodexPlatform {
                 agent,
             };
         };
-        let reader = BufReader::new(file);
 
         for line in reader.lines() {
-            let Ok(line) = line else { continue };
+            let line = match line {
+                Ok(line) => line,
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => continue,
+                Err(_) => break,
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -165,15 +238,15 @@ impl CodexPlatform {
 
     fn cached_scan_summary(
         &self,
-        path: &Path,
+        rollout: &CodexRollout,
         session_key: &str,
         cache: Option<&SessionSummaryCache<'_>>,
     ) -> SummaryData {
         let Some(cache) = cache else {
-            return self.scan_summary(path);
+            return self.scan_summary(rollout);
         };
-        let Some(fingerprint) = SessionSummaryCache::fingerprint(path) else {
-            return self.scan_summary(path);
+        let Some(fingerprint) = SessionSummaryCache::fingerprint(&rollout.path) else {
+            return self.scan_summary(rollout);
         };
 
         if let Some(cached) = cache.get("codex", session_key, &fingerprint) {
@@ -181,25 +254,56 @@ impl CodexPlatform {
                 session_id: cached.session_id,
                 cwd: cached.cwd,
                 preview: cached.preview,
-                agent: self.scan_agent_metadata(path),
+                agent: self.scan_agent_metadata(rollout),
             };
         }
 
-        let summary = self.scan_summary(path);
+        let summary = self.scan_summary(rollout);
         let cached = CachedSessionSummary {
             session_id: summary.session_id.clone(),
             title: String::new(),
             preview: summary.preview.clone(),
-            updated_at: modified_nanos(path).to_string(),
+            updated_at: modified_nanos(&rollout.path).to_string(),
             cwd: summary.cwd.clone(),
         };
         let _ = cache.upsert("codex", session_key, &fingerprint, &cached);
         summary
     }
 
-    fn scan_agent_metadata(&self, path: &Path) -> Option<CodexAgentMetadata> {
-        let file = File::open(path).ok()?;
-        for line in BufReader::new(file).lines().map_while(Result::ok) {
+    fn cached_key_scan(&self, rollout: &CodexRollout) -> KeyScan {
+        static CACHE: OnceLock<Mutex<HashMap<PathBuf, KeyScan>>> = OnceLock::new();
+        let len = fs::metadata(&rollout.path)
+            .map(|metadata| metadata.len())
+            .unwrap_or_default();
+        let modified = modified_nanos(&rollout.path);
+        let cache = CACHE.get_or_init(Default::default);
+        if let Some(cached) = cache
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&rollout.path).cloned())
+        {
+            if cached.len == len && cached.modified == modified {
+                return cached;
+            }
+        }
+        let summary = self.scan_summary(rollout);
+        let scan = KeyScan {
+            len,
+            modified,
+            session_id: summary.session_id,
+            parent_session_id: summary
+                .agent
+                .and_then(|metadata| metadata.parent_session_id),
+        };
+        if let Ok(mut map) = cache.lock() {
+            map.insert(rollout.path.clone(), scan.clone());
+        }
+        scan
+    }
+
+    fn scan_agent_metadata(&self, rollout: &CodexRollout) -> Option<CodexAgentMetadata> {
+        let reader = rollout.open().ok()?;
+        for line in reader.lines().map_while(Result::ok) {
             let Ok(parsed) = serde_json::from_str::<Value>(line.trim()) else {
                 continue;
             };
@@ -219,7 +323,7 @@ impl CodexPlatform {
         None
     }
 
-    fn thread_id(&self, lines: &[Value], path: &Path) -> String {
+    fn thread_id(&self, lines: &[Value], rollout: &CodexRollout) -> String {
         for line in lines {
             if let Some(id) = line
                 .get("payload")
@@ -230,10 +334,7 @@ impl CodexPlatform {
             }
         }
 
-        path.file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("unknown")
-            .to_string()
+        rollout.stem()
     }
 
     fn cwd(&self, lines: &[Value]) -> String {
@@ -392,9 +493,13 @@ impl CodexPlatform {
         let mut entries = Vec::new();
         let mut indexed_bytes = 0usize;
         let mut msg_index = 0usize;
+        let Some(reader) = CodexRollout::resolve(session_key).and_then(|rollout| rollout.open().ok())
+        else {
+            return entries;
+        };
 
-        let _ = visit_bounded_jsonl_lines(
-            Path::new(session_key),
+        let _ = visit_bounded_jsonl_reader(
+            reader,
             MAX_INDEX_SOURCE_LINE_BYTES,
             |raw_line| {
                 let Ok(line) = serde_json::from_slice::<Value>(raw_line) else {
@@ -640,8 +745,8 @@ impl PlatformAdapter for CodexPlatform {
         }
 
         let mut entries = Vec::new();
-        collect_jsonl_recursive(&self.sessions_root, &mut entries);
-        entries.sort_by(|a, b| modified_nanos(b).cmp(&modified_nanos(a)));
+        collect_rollouts(&self.sessions_root, &mut entries);
+        entries.sort_by_cached_key(|rollout| std::cmp::Reverse(modified_nanos(&rollout.path)));
 
         if self.project_root.is_none() {
             let total = entries.len();
@@ -654,15 +759,15 @@ impl PlatformAdapter for CodexPlatform {
 
             let items = page
                 .iter()
-                .map(|path| self.session_item(path, alias_map, None))
+                .map(|rollout| self.session_item(rollout, alias_map, None))
                 .collect();
             return SessionListResult { total, items };
         }
 
         let items: Vec<SessionListItem> = entries
             .iter()
-            .filter_map(|path| {
-                let item = self.session_item(path, alias_map, None);
+            .filter_map(|rollout| {
+                let item = self.session_item(rollout, alias_map, None);
                 if self.includes_project_cwd(&item.cwd) {
                     Some(item)
                 } else {
@@ -695,8 +800,8 @@ impl PlatformAdapter for CodexPlatform {
         }
 
         let mut entries = Vec::new();
-        collect_jsonl_recursive(&self.sessions_root, &mut entries);
-        entries.sort_by(|a, b| modified_nanos(b).cmp(&modified_nanos(a)));
+        collect_rollouts(&self.sessions_root, &mut entries);
+        entries.sort_by_cached_key(|rollout| std::cmp::Reverse(modified_nanos(&rollout.path)));
 
         if self.project_root.is_none() {
             let total = entries.len();
@@ -709,15 +814,15 @@ impl PlatformAdapter for CodexPlatform {
 
             let items = page
                 .iter()
-                .map(|path| self.session_item(path, alias_map, cache))
+                .map(|rollout| self.session_item(rollout, alias_map, cache))
                 .collect();
             return SessionListResult { total, items };
         }
 
         let items: Vec<SessionListItem> = entries
             .iter()
-            .filter_map(|path| {
-                let item = self.session_item(path, alias_map, cache);
+            .filter_map(|rollout| {
+                let item = self.session_item(rollout, alias_map, cache);
                 if self.includes_project_cwd(&item.cwd) {
                     Some(item)
                 } else {
@@ -741,19 +846,17 @@ impl PlatformAdapter for CodexPlatform {
         }
 
         let mut entries = Vec::new();
-        collect_jsonl_recursive(&self.sessions_root, &mut entries);
+        collect_rollouts(&self.sessions_root, &mut entries);
         Some(
             entries
                 .into_iter()
-                .map(|path| {
-                    let summary = self.scan_summary(&path);
+                .map(|rollout| {
+                    let scan = self.cached_key_scan(&rollout);
                     SessionKey {
-                        key: encode_path_key(&path),
-                        sort_key: modified_nanos(&path) as i128,
-                        session_id: summary.session_id,
-                        parent_session_id: summary
-                            .agent
-                            .and_then(|metadata| metadata.parent_session_id),
+                        key: rollout.session_key(),
+                        sort_key: scan.modified as i128,
+                        session_id: scan.session_id,
+                        parent_session_id: scan.parent_session_id,
                     }
                 })
                 .collect(),
@@ -766,11 +869,8 @@ impl PlatformAdapter for CodexPlatform {
         alias_map: &HashMap<String, String>,
         cache: Option<&SessionSummaryCache<'_>>,
     ) -> Option<SessionListItem> {
-        let path = Path::new(session_key);
-        if !path.exists() {
-            return None;
-        }
-        let item = self.session_item(path, alias_map, cache);
+        let rollout = CodexRollout::resolve(session_key)?;
+        let item = self.session_item(&rollout, alias_map, cache);
         if self.project_root.is_some() && !self.includes_project_cwd(&item.cwd) {
             return None;
         }
@@ -782,9 +882,10 @@ impl PlatformAdapter for CodexPlatform {
         session_key: &str,
         alias_map: &HashMap<String, String>,
     ) -> Result<SessionDetail, String> {
-        let path = Path::new(session_key);
-        let lines = self.read_jsonl(path);
-        let thread_id = self.thread_id(&lines, path);
+        let rollout = CodexRollout::resolve(session_key)
+            .ok_or_else(|| format!("Codex session not found: {session_key}"))?;
+        let lines = self.read_jsonl(&rollout);
+        let thread_id = self.thread_id(&lines, &rollout);
         let alias = alias_map.get(session_key).cloned().unwrap_or_default();
 
         Ok(SessionDetail {
@@ -809,13 +910,24 @@ impl PlatformAdapter for CodexPlatform {
             return Err(format!("Invalid edit target: {edit_target}"));
         }
 
-        let path = Path::new(parts[0]);
+        let rollout = CodexRollout::resolve(parts[0])
+            .ok_or_else(|| format!("Codex session not found: {}", parts[0]))?;
         let line_index: usize = parts[1]
             .parse()
             .map_err(|error| format!("Invalid line index: {error}"))?;
         // Block line indices count the rows `read_jsonl` yields, which skips
         // blank and unparsable lines.
-        let mut editor = JsonlEditor::open(path)?;
+        let (mut editor, compressed_source) = if rollout.compressed {
+            let snapshot = SourceSnapshot::read(&rollout.path)?;
+            let raw = zstd::stream::decode_all(snapshot.bytes())
+                .map_err(|error| format!("Failed to decompress Codex session: {error}"))?;
+            let text = String::from_utf8(raw).map_err(|_| {
+                "Codex session is not valid UTF-8; refusing to rewrite it".to_string()
+            })?;
+            (JsonlEditor::from_text(text), Some(snapshot))
+        } else {
+            (JsonlEditor::open(&rollout.path)?, None)
+        };
         let parsed_lines = editor.parsed_line_indices().to_vec();
         let Some(&raw_index) = parsed_lines.get(line_index) else {
             return Err("Line index out of range".to_string());
@@ -915,11 +1027,19 @@ impl PlatformAdapter for CodexPlatform {
             changes: &changes,
         });
 
+        let commit = || match compressed_source {
+            Some(snapshot) => {
+                let compressed = zstd::bulk::compress(editor.render().as_bytes(), COMPRESSION_LEVEL)
+                    .map_err(|error| format!("Compress error: {error}"))?;
+                snapshot.replace(&compressed)
+            }
+            None => editor.commit(),
+        };
         match (self.sessions_root.parent(), history_edit) {
             (Some(codex_home), Some(history_edit)) => {
-                commit_with_codex_history(codex_home, &history_edit, || editor.commit())?;
+                commit_with_codex_history(codex_home, &history_edit, commit)?;
             }
-            _ => editor.commit()?,
+            _ => commit()?,
         }
 
         Ok(old_content)
@@ -937,8 +1057,7 @@ impl PlatformAdapter for CodexPlatform {
         let Some(index) = index else {
             return false;
         };
-        let path = Path::new(session_key);
-        let Some(fingerprint) = SessionSummaryCache::fingerprint(path) else {
+        let Some(fingerprint) = rollout_fingerprint(session_key) else {
             return false;
         };
         if index.is_current("codex", session_key, &fingerprint) {
@@ -955,10 +1074,7 @@ impl PlatformAdapter for CodexPlatform {
         session_key: &str,
         index: Option<&SessionContentIndex<'_>>,
     ) -> bool {
-        let (Some(index), Some(fingerprint)) = (
-            index,
-            SessionSummaryCache::fingerprint(Path::new(session_key)),
-        ) else {
+        let (Some(index), Some(fingerprint)) = (index, rollout_fingerprint(session_key)) else {
             return false;
         };
         index.is_current("codex", session_key, &fingerprint)
@@ -987,8 +1103,7 @@ impl PlatformAdapter for CodexPlatform {
         let Some(index) = index else {
             return self.content_search(session_key, &needle);
         };
-        let path = Path::new(session_key);
-        let Some(fingerprint) = SessionSummaryCache::fingerprint(path) else {
+        let Some(fingerprint) = rollout_fingerprint(session_key) else {
             return self.content_search(session_key, &needle);
         };
 
@@ -1456,7 +1571,7 @@ fn modified_nanos(path: &Path) -> u128 {
         .unwrap_or(0)
 }
 
-fn collect_jsonl_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+fn collect_rollouts(dir: &Path, out: &mut Vec<CodexRollout>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -1464,22 +1579,39 @@ fn collect_jsonl_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_jsonl_recursive(&path, out);
-        } else if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
-            out.push(path);
+            collect_rollouts(&path, out);
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(ROLLOUT_SUFFIX) {
+            out.push(CodexRollout {
+                path,
+                compressed: false,
+            });
+        } else if let Some(plain_name) = name.strip_suffix(COMPRESSED_SUFFIX) {
+            if plain_name.ends_with(ROLLOUT_SUFFIX) && !path.with_file_name(plain_name).is_file() {
+                out.push(CodexRollout {
+                    path,
+                    compressed: true,
+                });
+            }
         }
     }
+}
+
+fn rollout_fingerprint(session_key: &str) -> Option<SessionSummaryFingerprint> {
+    SessionSummaryCache::fingerprint(&CodexRollout::resolve(session_key)?.path)
 }
 
 impl CodexPlatform {
     fn session_item(
         &self,
-        path: &Path,
+        rollout: &CodexRollout,
         alias_map: &HashMap<String, String>,
         cache: Option<&SessionSummaryCache<'_>>,
     ) -> SessionListItem {
-        let session_key = encode_path_key(path);
-        let summary = self.cached_scan_summary(path, &session_key, cache);
+        let session_key = rollout.session_key();
+        let summary = self.cached_scan_summary(rollout, &session_key, cache);
         let alias = alias_map.get(&session_key).cloned().unwrap_or_default();
 
         SessionListItem {
@@ -1493,7 +1625,7 @@ impl CodexPlatform {
             },
             alias_title: alias,
             preview: summary.preview,
-            updated_at: modified_nanos(path).to_string(),
+            updated_at: modified_nanos(&rollout.path).to_string(),
             cwd: summary.cwd,
             editable: true,
             content_matches: vec![],
@@ -1631,7 +1763,9 @@ mod tests {
         .expect("write session");
 
         let platform = CodexPlatform::new(root.clone(), None);
-        let metadata = platform.scan_agent_metadata(&path).unwrap();
+        let metadata = platform
+            .scan_agent_metadata(&CodexRollout::resolve(&path.to_string_lossy()).unwrap())
+            .unwrap();
         fs::remove_dir_all(root).ok();
 
         assert_eq!(metadata.parent_session_id.as_deref(), Some("parent"));
@@ -1748,7 +1882,8 @@ mod tests {
         let old = platform
             .update_message(&edit_target, "new request")
             .expect("update response item");
-        let updated = platform.read_jsonl(&path);
+        let updated =
+            platform.read_jsonl(&CodexRollout::resolve(&path.to_string_lossy()).unwrap());
 
         fs::remove_dir_all(root).ok();
 
@@ -1957,5 +2092,159 @@ mod tests {
         assert_eq!(summary.0, "new and longer request");
         assert_eq!(summary.1, "new and longer request");
         assert_eq!(summary.2, "new and longer request");
+    }
+
+    fn write_compressed(path: &Path, text: &str) {
+        let compressed = zstd::bulk::compress(text.as_bytes(), 3).expect("compress rollout");
+        fs::write(path, compressed).expect("write compressed rollout");
+    }
+
+    #[test]
+    fn lists_reads_and_searches_compressed_rollouts() {
+        let home = std::env::temp_dir().join(format!(
+            "memory-forge-codex-zst-read-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&home);
+        let sessions = home.join("sessions").join("2026").join("05");
+        fs::create_dir_all(&sessions).expect("create sessions dir");
+        let lines = [
+            r#"{"timestamp":"t0","type":"session_meta","payload":{"id":"thread-zst","cwd":"C:\\work"}}"#,
+            r#"{"timestamp":"t1","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"compressed request"}]}}"#,
+            r#"{"timestamp":"t2","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer with needle-zst"}]}}"#,
+        ];
+        let text = format!("{}\n", lines.join("\n"));
+        write_compressed(&sessions.join("rollout-old.jsonl.zst"), &text);
+        fs::write(
+            sessions.join("rollout-live.jsonl"),
+            text.replace("thread-zst", "thread-live"),
+        )
+        .expect("write plain rollout");
+        write_compressed(&sessions.join("rollout-live.jsonl.zst"), "stale copy\n");
+
+        let platform = CodexPlatform::new(home.clone(), None);
+        let listed = platform.list_sessions(&HashMap::new(), None, 0);
+        let keys = platform.list_session_keys().expect("session keys");
+        let mut ids: Vec<&str> = listed
+            .items
+            .iter()
+            .map(|item| item.session_id.as_str())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["thread-live", "thread-zst"]);
+        assert_eq!(keys.len(), 2);
+        assert!(listed
+            .items
+            .iter()
+            .all(|item| item.session_key.ends_with(".jsonl")));
+
+        let item = listed
+            .items
+            .iter()
+            .find(|item| item.session_id == "thread-zst")
+            .expect("compressed session is listed");
+        assert_eq!(item.preview, "compressed request");
+        assert_eq!(item.cwd, r"C:\work");
+        let key = item.session_key.clone();
+        assert!(keys.iter().any(|entry| entry.key == key));
+        assert!(platform
+            .session_list_item(&key, &HashMap::new(), None)
+            .is_some());
+
+        let detail = platform
+            .get_session_detail(&key, &HashMap::new())
+            .expect("compressed session detail");
+        assert_eq!(detail.session_id, "thread-zst");
+        assert_eq!(detail.cwd, r"C:\work");
+        let roles: Vec<&str> = detail
+            .blocks
+            .iter()
+            .map(|block| block.role.as_str())
+            .collect();
+        assert_eq!(roles, ["user", "assistant"]);
+        assert_eq!(platform.content_search(&key, "needle-zst").len(), 1);
+        assert!(platform
+            .get_session_detail(&format!("{key}.missing"), &HashMap::new())
+            .is_err());
+
+        fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn update_message_rewrites_compressed_rollout_and_keeps_it_compressed() {
+        let home = std::env::temp_dir().join(format!(
+            "memory-forge-codex-zst-edit-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&home);
+        let sessions = home.join("sessions");
+        fs::create_dir_all(&sessions).expect("create temp dir");
+        let compressed_path = sessions.join("rollout-test.jsonl.zst");
+        let lines = [
+            r#"{"timestamp":"t0","ordinal":0,"type":"session_meta","payload":{"id":"thread-1","create_time":1795068955.5778801}}"#,
+            r#"{"timestamp":"t1","ordinal":1,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"old request"}]}}"#,
+            "this line is not json",
+            r#"{"timestamp":"t3","ordinal":3,"type":"event_msg","payload":{"type":"task_started","started_at":1795068953}}"#,
+        ];
+        let original = format!("{}\n", lines.join("\n"));
+        write_compressed(&compressed_path, &original);
+        let file_len = original.len() as i64;
+
+        let history = Connection::open(home.join("thread_history_1.sqlite")).expect("history db");
+        history
+            .execute_batch(
+                "CREATE TABLE thread_items (thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, item_id TEXT NOT NULL, rollout_ordinal INTEGER NOT NULL, item_json TEXT NOT NULL, item_type TEXT NOT NULL DEFAULT '', PRIMARY KEY (thread_id, turn_id, item_id));
+                 CREATE TABLE thread_turns (thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, rollout_byte_offset INTEGER, rollout_end_byte_offset INTEGER, PRIMARY KEY (thread_id, turn_id));
+                 CREATE TABLE thread_history_projection_state (thread_id TEXT PRIMARY KEY, next_rollout_byte_offset INTEGER NOT NULL, next_rollout_ordinal INTEGER NOT NULL);",
+            )
+            .expect("history schema");
+        history
+            .execute(
+                "INSERT INTO thread_history_projection_state VALUES ('thread-1', ?1, 4)",
+                params![file_len],
+            )
+            .expect("insert projection state");
+        drop(history);
+
+        let platform = CodexPlatform::new(home.clone(), None);
+        let key = platform.list_sessions(&HashMap::new(), None, 0).items[0]
+            .session_key
+            .clone();
+        let detail = platform
+            .get_session_detail(&key, &HashMap::new())
+            .expect("detail");
+        let edit_target = detail.blocks[0].edit_target.clone();
+        let old = platform
+            .update_message(&edit_target, "new and longer request")
+            .expect("update compressed message");
+        assert_eq!(old, "old request");
+
+        assert!(!sessions.join("rollout-test.jsonl").exists());
+        let stored = fs::read(&compressed_path).expect("read compressed rollout");
+        let expected = original.replace("old request", "new and longer request");
+        assert_eq!(
+            zstd::zstd_safe::get_frame_content_size(&stored).ok().flatten(),
+            Some(expected.len() as u64)
+        );
+        let updated = String::from_utf8(zstd::stream::decode_all(stored.as_slice()).expect("decode"))
+            .expect("utf-8");
+        assert_eq!(updated, expected);
+        let reloaded = platform
+            .get_session_detail(&key, &HashMap::new())
+            .expect("detail after edit");
+        assert_eq!(reloaded.blocks[0].content, "new and longer request");
+
+        let history = Connection::open(home.join("thread_history_1.sqlite")).expect("history db");
+        let next_offset: i64 = history
+            .query_row(
+                "SELECT next_rollout_byte_offset FROM thread_history_projection_state",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read projection state");
+        drop(history);
+        fs::remove_dir_all(&home).ok();
+
+        assert_eq!(next_offset as usize, updated.len());
     }
 }
