@@ -942,8 +942,7 @@ impl PlatformAdapter for CodexPlatform {
         };
         let field_name = if direct_event { "" } else { parts[3] };
 
-        let (old_content, role, ordinal) = editor.edit_line(raw_index, |row| {
-            let ordinal = row.get("ordinal").and_then(Value::as_i64);
+        let (old_content, role) = editor.edit_line(raw_index, |row| {
             let Some(payload) = row.get_mut("payload") else {
                 return Err("Missing payload".to_string());
             };
@@ -961,7 +960,7 @@ impl PlatformAdapter for CodexPlatform {
                     .unwrap_or_default()
                     .to_string();
                 payload["message"] = Value::String(new_content.to_string());
-                return Ok((old_content, role, ordinal));
+                return Ok((old_content, role));
             }
 
             if payload.get("type").and_then(Value::as_str) != Some("message") {
@@ -996,17 +995,8 @@ impl PlatformAdapter for CodexPlatform {
                 old
             };
 
-            Ok((old_content, role, ordinal))
+            Ok((old_content, role))
         })?;
-
-        sync_mirrored_messages(
-            &mut editor,
-            &parsed_lines,
-            line_index,
-            &role,
-            &old_content,
-            new_content,
-        )?;
 
         let thread_id = parsed_lines
             .first()
@@ -1017,10 +1007,19 @@ impl PlatformAdapter for CodexPlatform {
                     .and_then(Value::as_str)
                     .map(ToString::to_string)
             });
+        let scope = mirrors::sync(
+            &mut editor,
+            &parsed_lines,
+            line_index,
+            thread_id.as_deref(),
+            &role,
+            &old_content,
+            new_content,
+        )?;
         let changes = editor.changes();
         let history_edit = thread_id.as_deref().map(|thread_id| CodexHistoryEdit {
             thread_id,
-            ordinal,
+            scope,
             role: &role,
             old_content: &old_content,
             new_content,
@@ -1266,117 +1265,14 @@ fn collect_codex_text(value: &Value, out: &mut Vec<String>) {
     }
 }
 
-/// How far from an edited message its mirrored copies are looked for.
-const CODEX_MIRROR_WINDOW: usize = 3;
-
-/// Codex writes the same message more than once: the model-facing
-/// `response_item` plus an event the UI replays (`user_message` /
-/// `agent_message` in older rollouts, `item_completed` in newer ones). Keep
-/// those copies in step with the edit.
-fn sync_mirrored_messages(
-    editor: &mut JsonlEditor,
-    parsed_lines: &[usize],
-    changed_line_index: usize,
-    role: &str,
-    old_content: &str,
-    new_content: &str,
-) -> Result<(), String> {
-    if role.is_empty() || old_content.is_empty() {
-        return Ok(());
-    }
-
-    let first = changed_line_index.saturating_sub(CODEX_MIRROR_WINDOW);
-    let last = (changed_line_index + CODEX_MIRROR_WINDOW).min(parsed_lines.len().saturating_sub(1));
-    for line_index in first..=last {
-        if line_index == changed_line_index {
-            continue;
-        }
-        editor.try_edit_line(parsed_lines[line_index], |row| {
-            sync_mirrored_row(row, role, old_content, new_content);
-            Ok(Some(()))
-        })?;
-    }
-
-    if role != "assistant" {
-        return Ok(());
-    }
-    // The turn summary repeats the final answer.
-    for &raw_index in parsed_lines.iter().skip(changed_line_index + 1) {
-        let is_summary = editor
-            .line(raw_index)
-            .is_some_and(|line| line.contains("\"task_complete\""));
-        if !is_summary {
-            continue;
-        }
-        let reached_summary = editor.try_edit_line(raw_index, |row| {
-            let Some(payload) = row.get_mut("payload") else {
-                return Ok(None);
-            };
-            if payload.get("type").and_then(Value::as_str) != Some("task_complete") {
-                return Ok(None);
-            }
-            if payload.get("last_agent_message").and_then(Value::as_str) == Some(old_content) {
-                payload["last_agent_message"] = Value::String(new_content.to_string());
-            }
-            Ok(Some(()))
-        })?;
-        if reached_summary.is_some() {
-            break;
-        }
-    }
-    Ok(())
-}
-
-fn sync_mirrored_row(row: &mut Value, role: &str, old_content: &str, new_content: &str) {
-    let Some(payload) = row.get_mut("payload") else {
-        return;
-    };
-    match payload.get("type").and_then(Value::as_str) {
-        Some("user_message") if role == "user" => {
-            if payload.get("message").and_then(Value::as_str) == Some(old_content) {
-                payload["message"] = Value::String(new_content.to_string());
-            }
-        }
-        Some("agent_message") if role == "assistant" => {
-            if payload.get("message").and_then(Value::as_str) == Some(old_content) {
-                payload["message"] = Value::String(new_content.to_string());
-            }
-        }
-        Some("message") => {
-            if payload.get("role").and_then(Value::as_str) != Some(role) {
-                return;
-            }
-            if let Some(content) = payload.get_mut("content") {
-                update_mirrored_response_content(content, old_content, new_content);
-            }
-        }
-        Some("item_completed") => {
-            let Some(item) = payload.get_mut("item") else {
-                return;
-            };
-            let item_role = match item.get("type").and_then(Value::as_str) {
-                Some("UserMessage") => "user",
-                Some("AgentMessage") => "assistant",
-                _ => return,
-            };
-            if item_role != role {
-                return;
-            }
-            if let Some(content) = item.get_mut("content") {
-                update_mirrored_response_content(content, old_content, new_content);
-            }
-        }
-        _ => {}
-    }
-}
+mod mirrors;
 
 // ─── Codex history index ───
 
 /// What changed in a rollout, for the stores Codex derives from it.
 struct CodexHistoryEdit<'a> {
     thread_id: &'a str,
-    /// `ordinal` of the edited rollout line, when the rollout records one.
-    ordinal: Option<i64>,
+    scope: mirrors::Scope,
     role: &'a str,
     old_content: &'a str,
     new_content: &'a str,
@@ -1455,42 +1351,37 @@ fn stage_codex_history(
         "assistant" => Some("agentMessage"),
         _ => None,
     };
-    if let (Some(item_type), Some(ordinal), false) =
-        (item_type, edit.ordinal, edit.old_content.is_empty())
-    {
-        let window = CODEX_MIRROR_WINDOW as i64;
+    if let Some(item_type) = item_type.filter(|_| !edit.scope.ordinals.is_empty()) {
+        // The projection may point at a completed item instead of the response.
+        // Never use text or proximity to break a tie between history entries.
         let rows: Vec<(String, String, String)> = tx
             .prepare(
                 "SELECT turn_id, item_id, item_json FROM thread_items
-                 WHERE thread_id = ?1 AND item_type = ?2 AND rollout_ordinal BETWEEN ?3 AND ?4",
+                 WHERE thread_id = ?1 AND item_type = ?2
+                   AND rollout_ordinal IN (SELECT value FROM json_each(?3))
+                   AND (?4 IS NULL OR turn_id = ?4) AND (?5 IS NULL OR item_id = ?5)
+                 LIMIT 2",
             )?
             .query_map(
-                params![edit.thread_id, item_type, ordinal - window, ordinal + window],
+                params![
+                    edit.thread_id,
+                    item_type,
+                    json!(edit.scope.ordinals).to_string(),
+                    edit.scope.turn,
+                    edit.scope.item,
+                ],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?
             .collect::<rusqlite::Result<_>>()?;
 
-        for (turn_id, item_id, item_json) in rows {
-            let Ok(old_item) = serde_json::from_str::<Value>(&item_json) else {
-                continue;
-            };
-            let mut new_item = old_item.clone();
-            if new_item.get("text").and_then(Value::as_str) == Some(edit.old_content) {
-                new_item["text"] = Value::String(edit.new_content.to_string());
+        if let [(turn_id, item_id, item_json)] = rows.as_slice() {
+            if let Some(updated) = updated_history_item(item_json, edit) {
+                tx.execute(
+                    "UPDATE thread_items SET item_json = ?1
+                     WHERE thread_id = ?2 AND turn_id = ?3 AND item_id = ?4",
+                    params![updated, edit.thread_id, turn_id, item_id],
+                )?;
             }
-            if let Some(content) = new_item.get_mut("content") {
-                update_mirrored_response_content(content, edit.old_content, edit.new_content);
-            }
-            if new_item == old_item {
-                continue;
-            }
-            let updated = splice_changed_strings(&item_json, &old_item, &new_item)
-                .unwrap_or_else(|| new_item.to_string());
-            tx.execute(
-                "UPDATE thread_items SET item_json = ?1
-                 WHERE thread_id = ?2 AND turn_id = ?3 AND item_id = ?4",
-                params![updated, edit.thread_id, turn_id, item_id],
-            )?;
         }
     }
 
@@ -1517,6 +1408,20 @@ fn stage_codex_history(
     Ok(())
 }
 
+fn updated_history_item(item_json: &str, edit: &CodexHistoryEdit<'_>) -> Option<String> {
+    let old: Value = serde_json::from_str(item_json).ok()?;
+    let mut new = old.clone();
+    if new.get("text").and_then(Value::as_str) == Some(edit.old_content) {
+        new["text"] = Value::String(edit.new_content.to_string());
+    }
+    if let Some(text) = new.get_mut("content").and_then(|c| matching_text(c, edit.old_content)) {
+        *text = Value::String(edit.new_content.to_string());
+    }
+    (new != old).then(|| {
+        splice_changed_strings(item_json, &old, &new).unwrap_or_else(|| new.to_string())
+    })
+}
+
 /// The thread list shows text copied from the first user message.
 fn sync_codex_thread_summary(codex_home: &Path, edit: &CodexHistoryEdit<'_>) {
     if edit.role != "user" || edit.old_content.is_empty() || edit.new_content.is_empty() {
@@ -1535,22 +1440,18 @@ fn sync_codex_thread_summary(codex_home: &Path, edit: &CodexHistoryEdit<'_>) {
     }
 }
 
-fn update_mirrored_response_content(content: &mut Value, old_content: &str, new_content: &str) {
-    if content.as_str() == Some(old_content) {
-        *content = Value::String(new_content.to_string());
-        return;
+fn matching_text<'a>(content: &'a mut Value, old: &str) -> Option<&'a mut Value> {
+    if content.as_str() == Some(old) {
+        return Some(content);
     }
-
-    let Some(items) = content.as_array_mut() else {
-        return;
-    };
-
-    for item in items {
-        if item.get("text").and_then(Value::as_str) == Some(old_content) {
-            item["text"] = Value::String(new_content.to_string());
-            return;
-        }
-    }
+    // Mirrored arrays can have a different shape. Never guess between equal parts.
+    let mut matches = content
+        .as_array_mut()?
+        .iter_mut()
+        .filter_map(|part| part.get_mut("text"))
+        .filter(|text| text.as_str() == Some(old));
+    let text = matches.next()?;
+    matches.next().is_none().then_some(text)
 }
 
 fn encode_path_key(path: &Path) -> String {
@@ -1707,6 +1608,9 @@ fn normalize_path_for_prefix(path: &str) -> String {
     }
     value
 }
+
+#[cfg(test)]
+mod mirror_tests;
 
 #[cfg(test)]
 mod tests {
