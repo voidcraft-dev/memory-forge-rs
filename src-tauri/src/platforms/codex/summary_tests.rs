@@ -312,3 +312,78 @@ fn windows_verbatim_paths_match_the_desktop_format() {
     platform.update_message(&target, "changed").unwrap();
     s.check("changed", "changed", "changed");
 }
+
+fn check_explicit_same_title(packed: bool) {
+    let s = Sample::new(&[question("same text")], packed, "same text");
+    let index = s.home.0.join("session_index.jsonl");
+    let original = b"{\"id\":\"t\",\"thread_name\":\"same text\"}\n";
+    fs::write(&index, original).unwrap();
+    s.edit("1::0::text", "new text");
+    s.check("new text", "new text", "same text");
+    s.edit("1::0::text", "same text");
+    s.check("same text", "same text", "same text");
+    assert_eq!(fs::read(index).unwrap(), original);
+}
+
+#[test]
+fn explicit_same_title_survives_plain_edit() {
+    check_explicit_same_title(false);
+}
+
+#[test]
+fn explicit_same_title_survives_compressed_edit() {
+    check_explicit_same_title(true);
+}
+
+#[test]
+fn last_rename_is_scoped_to_the_edited_thread() {
+    for (names, expected) in [
+        (vec![("other", "same")], "new"),
+        (vec![("t", "same"), ("t", "")], "new"),
+        (vec![("t", ""), ("t", "same"), ("other", "")], "same"),
+    ] {
+        let s = Sample::new(&[event("same")], false, "same");
+        let mut index = String::from("\u{feff}");
+        for (id, name) in names {
+            index.push_str(&json!({"id":id, "thread_name":name}).to_string());
+            index.push_str("\r\n");
+        }
+        fs::write(s.home.0.join("session_index.jsonl"), index).unwrap();
+        s.edit("1", "new");
+        s.check("new", "new", expected);
+    }
+}
+
+#[test]
+fn uncertain_index_only_suppresses_title_sync() {
+    for directory in [true, false] {
+        let s = Sample::new(&[event("same")], false, "same");
+        let index = s.home.0.join("session_index.jsonl");
+        if directory {
+            fs::create_dir(index).unwrap();
+        } else {
+            fs::write(index, r#"{"id":"t","thread_name":"#).unwrap();
+        }
+        s.edit("1", "new");
+        s.check("new", "new", "same");
+    }
+}
+
+#[test]
+fn truncated_index_preserves_unknown_title_but_honors_recent_reset() {
+    let s = Sample::new(&[event("same")], false, "same");
+    let path = s.home.0.join("session_index.jsonl");
+    let mut index = String::from(r#"{"id":"t","thread_name":"same"}"#);
+    index.push('\n');
+    index.push_str(&" ".repeat(8 * 1024 * 1024));
+    index.push('\n');
+    fs::write(&path, &index).unwrap();
+    s.edit("1", "new");
+    s.check("new", "new", "same");
+
+    index.push_str(r#"{"id":"t","thread_name":""}"#);
+    fs::write(path, index).unwrap();
+    s.db.execute("UPDATE threads SET title='new'", []).unwrap();
+    s.edit("1", "updated");
+    s.check("updated", "updated", "updated");
+}

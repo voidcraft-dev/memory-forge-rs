@@ -169,11 +169,65 @@ fn same_rollout(path: &Path, stored: &str) -> bool {
     matches(path) || key.as_deref().is_some_and(matches)
 }
 
+// An explicit name can equal the first prompt. Only update a matching title
+// when the index has no name for this thread or its last rename was a reset.
+// An unreadable or incomplete index must not block first-message/preview sync.
+fn can_sync_title(home: &Path, thread: &str) -> bool {
+    use std::io::{ErrorKind, Read, Seek, SeekFrom};
+
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        id: String,
+        thread_name: String,
+    }
+
+    const MAX: u64 = 8 * 1024 * 1024;
+    let path = home.join("session_index.jsonl");
+    let len = match path.symlink_metadata() {
+        Err(e) => return e.kind() == ErrorKind::NotFound,
+        Ok(meta) if meta.is_file() => meta.len(),
+        _ => return false,
+    };
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    // Scan the append-only index newest first. Discard a partial leading row.
+    let offset = len.saturating_sub(MAX + 1);
+    let mut data = Vec::new();
+    if file.seek(SeekFrom::Start(offset)).is_err()
+        || file.take(MAX + 2).read_to_end(&mut data).is_err()
+        || data.len() as u64 != len - offset
+    {
+        return false;
+    }
+    let mut lines = data
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(&data)
+        .split(|&b| b == b'\n');
+    if len > MAX {
+        lines.next();
+    }
+    for line in lines.rev() {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_slice::<Entry>(line) else {
+            return false;
+        };
+        if entry.id == thread {
+            return entry.thread_name.trim().is_empty();
+        }
+    }
+    len <= MAX
+}
+
 pub(super) fn sync(
     db: &mut Connection,
+    home: &Path,
     path: &Path,
     edit: &CodexHistoryEdit<'_>,
 ) -> rusqlite::Result<()> {
+    let sync_title = can_sync_title(home, edit.thread_id);
     let tx = db.transaction()?;
     // Older versions may have only a subset of these columns.
     let columns = tx
@@ -182,6 +236,7 @@ pub(super) fn sync(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let fields: Vec<_> = ["rollout_path", "first_user_message", "preview", "title"]
         .into_iter()
+        .filter(|field| *field != "title" || sync_title)
         .filter(|field| columns.iter().any(|c| c == field))
         .collect();
     if fields.is_empty() {

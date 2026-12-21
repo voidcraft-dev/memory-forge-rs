@@ -1539,7 +1539,7 @@ fn sync_codex_thread_summary(codex_home: &Path, edit: &CodexHistoryEdit<'_>) {
         return;
     };
     // The rollout is already committed. Keep summary sync best effort.
-    let _ = summary::sync(&mut conn, path, edit);
+    let _ = summary::sync(&mut conn, codex_home, path, edit);
 }
 
 fn update_mirrored_response_content(content: &mut Value, old_content: &str, new_content: &str) {
