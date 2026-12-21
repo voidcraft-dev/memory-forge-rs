@@ -940,6 +940,8 @@ impl PlatformAdapter for CodexPlatform {
                 .parse()
                 .map_err(|error| format!("Invalid content index: {error}"))?
         };
+        let summary_path = summary::is_first(&editor, &parsed_lines, line_index, content_index)
+            .then_some(rollout.path.as_path());
         let field_name = if direct_event { "" } else { parts[3] };
 
         let (old_content, role, ordinal) = editor.edit_line(raw_index, |row| {
@@ -1025,6 +1027,7 @@ impl PlatformAdapter for CodexPlatform {
             old_content: &old_content,
             new_content,
             changes: &changes,
+            summary_path,
         });
 
         let commit = || match compressed_source {
@@ -1381,7 +1384,12 @@ struct CodexHistoryEdit<'a> {
     old_content: &'a str,
     new_content: &'a str,
     changes: &'a [LineChange],
+    summary_path: Option<&'a Path>,
 }
+
+mod summary;
+#[cfg(test)]
+mod summary_tests;
 
 /// Newest `<prefix>_<n>.sqlite` in the Codex home, e.g. `state_5.sqlite`.
 fn newest_codex_database(codex_home: &Path, prefix: &str) -> Option<PathBuf> {
@@ -1522,17 +1530,16 @@ fn sync_codex_thread_summary(codex_home: &Path, edit: &CodexHistoryEdit<'_>) {
     if edit.role != "user" || edit.old_content.is_empty() || edit.new_content.is_empty() {
         return;
     }
-    let Some(conn) =
+    let Some(path) = edit.summary_path else {
+        return;
+    };
+    let Some(mut conn) =
         newest_codex_database(codex_home, "state").and_then(|path| open_codex_database(&path))
     else {
         return;
     };
-    for column in ["title", "first_user_message", "preview"] {
-        let _ = conn.execute(
-            &format!("UPDATE threads SET {column} = ?1 WHERE id = ?2 AND {column} = ?3"),
-            params![edit.new_content, edit.thread_id, edit.old_content],
-        );
-    }
+    // The rollout is already committed. Keep summary sync best effort.
+    let _ = summary::sync(&mut conn, path, edit);
 }
 
 fn update_mirrored_response_content(content: &mut Value, old_content: &str, new_content: &str) {
