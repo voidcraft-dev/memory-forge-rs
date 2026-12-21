@@ -84,9 +84,34 @@ fn mirror_text<'a>(row: &'a mut Value, role: &str, old: &str) -> Option<&'a mut 
     }
 }
 
-// Events can precede or follow responses. Group a run of identical messages
-// in file order: R E | R E and E R | E R must pair the same way regardless
-// of which representation the user selected.
+// Each group may contain at most one row of each representation.
+// Return the bounds of the group containing the selected row.
+fn group_bounds(
+    rows: impl Iterator<Item = (usize, &'static str)>,
+    target: usize,
+) -> (usize, usize) {
+    let mut seen = Vec::new();
+    let mut found = false;
+    let mut bounds = (target, target);
+    for (i, kind) in rows {
+        if seen.contains(&kind) {
+            if found {
+                break;
+            }
+            seen.clear();
+        }
+        if seen.is_empty() {
+            bounds = (i, i);
+        }
+        bounds = (bounds.0.min(i), bounds.1.max(i));
+        found |= i == target;
+        seen.push(kind);
+    }
+    bounds
+}
+
+// R E | R E and E R | E R pair consistently from either end. For R E R,
+// the event could belong to either response. Do not guess its owner.
 fn group_start(
     editor: &JsonlEditor,
     lines: &[usize],
@@ -95,57 +120,49 @@ fn group_start(
     thread: Option<&str>,
     role: &str,
     old: &str,
-) -> usize {
-    let mut previous = Vec::new();
-    let mut last = target;
-    for i in (0..target).rev() {
-        if last - i > WINDOW {
-            break;
+) -> Option<usize> {
+    let mut run = Vec::new();
+    for step in [-1, 1] {
+        let mut last = target;
+        let mut cursor = target;
+        while let Some(i) = cursor.checked_add_signed(step).filter(|&i| i < lines.len()) {
+            cursor = i;
+            if last.abs_diff(i) > WINDOW {
+                break;
+            }
+            let Some(mut row) = editor
+                .line(lines[i])
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            else {
+                break;
+            };
+            if boundary(&row)
+                || !compatible(thread, row["payload"]["thread_id"].as_str())
+                || !compatible(item_id(&selected["payload"]), item_id(&row["payload"]))
+                || !compatible(
+                    selected["payload"]["turn_id"].as_str(),
+                    row["payload"]["turn_id"].as_str(),
+                )
+            {
+                break;
+            }
+            let Some(kind) = representation(&row) else {
+                continue;
+            };
+            if mirror_text(&mut row, role, old).is_none() {
+                break;
+            }
+            run.push((i, kind));
+            last = i;
         }
-        let Some(mut row) = editor
-            .line(lines[i])
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-        else {
-            break;
-        };
-        if boundary(&row)
-            || !compatible(thread, row["payload"]["thread_id"].as_str())
-            || !compatible(item_id(&selected["payload"]), item_id(&row["payload"]))
-            || !compatible(
-                selected["payload"]["turn_id"].as_str(),
-                row["payload"]["turn_id"].as_str(),
-            )
-        {
-            break;
+        if step < 0 {
+            run.reverse();
+            run.push((target, representation(selected)?));
         }
-        let Some(kind) = representation(&row) else {
-            continue;
-        };
-        if previous.is_empty() && Some(kind) == representation(selected) {
-            return target;
-        }
-        if mirror_text(&mut row, role, old).is_none() {
-            break;
-        }
-        previous.push((i, kind));
-        last = i;
     }
-    let mut seen = Vec::new();
-    let mut start = target;
-    for (index, kind) in previous.into_iter().rev() {
-        if seen.contains(&kind) {
-            seen.clear();
-        }
-        if seen.is_empty() {
-            start = index;
-        }
-        seen.push(kind);
-    }
-    if seen.contains(&representation(selected).unwrap_or_default()) {
-        target
-    } else {
-        start.max(target.saturating_sub(WINDOW))
-    }
+    let forward = group_bounds(run.iter().copied(), target);
+    let backward = group_bounds(run.iter().rev().copied(), target);
+    (forward == backward).then_some(forward.0.max(target.saturating_sub(WINDOW)))
 }
 
 pub(super) fn sync(
@@ -170,7 +187,9 @@ pub(super) fn sync(
     }
     let thread = thread.or(selected_thread);
     scope.include(&selected);
-    let start = group_start(editor, lines, target, &selected, thread, role, old);
+    let Some(start) = group_start(editor, lines, target, &selected, thread, role, old) else {
+        return Ok(scope);
+    };
     let mut seen = vec![representation(&selected).unwrap_or_default()];
     for (i, &raw) in lines.iter().enumerate().skip(start) {
         if i == target {

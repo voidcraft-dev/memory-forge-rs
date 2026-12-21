@@ -211,3 +211,68 @@ fn repeated_events_before_responses_stay_with_their_own_message() {
         assert_eq!(sample.edit(target), rows);
     }
 }
+
+fn check_incomplete_pairs(packed: bool) {
+    for (role, kind) in [("user", "user_message"), ("assistant", "agent_message")] {
+        for reversed in [false, true] {
+            let (mut a, mut b) = (response(role), event(kind));
+            if reversed {
+                std::mem::swap(&mut a, &mut b);
+            }
+            for index in 0..3 {
+                let mut rows = [a.clone(), b.clone(), a.clone()];
+                let sample = Sample::new(&rows, packed);
+                let target = if rows[index]["type"] == "response_item" {
+                    rows[index]["payload"]["content"] = json!("longer");
+                    format!("{index}::0::content")
+                } else {
+                    rows[index]["payload"]["message"] = json!("longer");
+                    index.to_string()
+                };
+                assert_eq!(sample.edit(&target), rows, "{role}, target {target}");
+            }
+        }
+    }
+}
+
+#[test]
+fn incomplete_pairs_do_not_guess_ownership_in_jsonl() {
+    check_incomplete_pairs(false);
+}
+
+#[test]
+fn incomplete_pairs_do_not_guess_ownership_in_zstd() {
+    check_incomplete_pairs(true);
+}
+
+#[test]
+fn incomplete_pair_excludes_the_unverified_event_from_history() {
+    let mut rows = [
+        json!({"type":"session_meta","payload":{"id":"t"}}),
+        response("user"),
+        event("user_message"),
+        response("user"),
+    ];
+    rows[1]["ordinal"] = json!(1);
+    rows[2]["ordinal"] = json!(2);
+    rows[3]["ordinal"] = json!(3);
+    let sample = Sample::new(&rows, true);
+    let db = Connection::open(sample.home.join("thread_history_1.sqlite")).unwrap();
+    db.execute_batch(r#"CREATE TABLE thread_items(thread_id TEXT,turn_id TEXT,item_id TEXT,rollout_ordinal INTEGER,item_json TEXT,item_type TEXT);
+        INSERT INTO thread_items VALUES
+            ('t','a','one',1,'{"text":"ok"}','userMessage'),
+            ('t','b','two',2,'{"text":"ok"}','userMessage');
+        CREATE TABLE thread_turns(thread_id TEXT,rollout_byte_offset INTEGER,rollout_end_byte_offset INTEGER);
+        CREATE TABLE thread_history_projection_state(thread_id TEXT,next_rollout_byte_offset INTEGER);"#).unwrap();
+    sample.edit("1::0::content");
+    let text = |ordinal: i64| {
+        db.query_row(
+            "SELECT json_extract(item_json,'$.text') FROM thread_items WHERE rollout_ordinal=?1",
+            [ordinal],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(text(1), "longer");
+    assert_eq!(text(2), "ok");
+}
