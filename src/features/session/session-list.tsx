@@ -346,11 +346,26 @@ export function cleanHumanPreview(raw?: string | null): string {
     .trim();
 }
 
+function sessionFolderKey(session: Session) {
+  const id = session.codexMetadata?.projectId;
+  if (id) {
+    return `codex-project:${id}`;
+  }
+  const cwd = session.cwd?.trim();
+  return cwd ? formatWorkspaceShortName(cwd) : "__ungrouped__";
+}
+
 export function getSessionReadableTitle(
-  session: Pick<Session, "aliasTitle" | "displayTitle" | "preview" | "sessionId">,
+  session: Pick<
+    Session,
+    "aliasTitle" | "codexMetadata" | "displayTitle" | "preview" | "sessionId"
+  >,
   untitledLabel: string
 ): string {
   if (session.aliasTitle?.trim()) return session.aliasTitle.trim();
+  if (session.codexMetadata?.title) {
+    return session.codexMetadata.title;
+  }
   const cleanedDisplay = session.displayTitle
     ? normalizeCleanPath(session.displayTitle)
     : "";
@@ -722,8 +737,8 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
     if (!matched) return;
     setPinnedCollapsed(false);
     setProjectsCollapsed(false);
-    if (matched.cwd) {
-      const folderKey = formatWorkspaceShortName(matched.cwd);
+    if (matched.cwd || matched.codexMetadata?.projectId) {
+      const folderKey = sessionFolderKey(matched);
       setCollapsedFolders((prev) => {
         const next = new Set(prev);
         next.delete(folderKey);
@@ -789,7 +804,7 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
 
     for (const s of unpinned) {
       const rawCwd = s.cwd?.trim() ?? "";
-      const folderKey = rawCwd ? formatWorkspaceShortName(rawCwd) : ungroupedKey;
+      const folderKey = sessionFolderKey(s);
       const existing = groupMap.get(folderKey);
       const ts = parseSessionTimestampMs(s.updatedAt);
       if (existing) {
@@ -797,7 +812,9 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
         if (ts > existing.latestTs) existing.latestTs = ts;
       } else {
         groupMap.set(folderKey, {
-          label: rawCwd ? folderKey : t("hud.ungroupedSessions"),
+          label:
+            s.codexMetadata?.projectName ??
+            (rawCwd ? folderKey : t("hud.ungroupedSessions")),
           fullCwd: rawCwd,
           items: [s],
           latestTs: ts,
@@ -1092,7 +1109,11 @@ export function SessionList({ collapsed = false }: { collapsed?: boolean }) {
     setRenamingKey(null);
     try {
       await api.setAlias(session.platform, session.sessionKey, trimmed);
-      const nextTitle = trimmed || session.displayTitle || session.sessionId;
+      const nextTitle =
+        trimmed ||
+        session.codexMetadata?.title ||
+        (session.platform === "codex" ? session.sessionId : session.displayTitle) ||
+        session.sessionId;
       dispatch({
         type: "updateSession",
         payload: {

@@ -8,6 +8,7 @@ use chrono::{Duration, Local, TimeZone};
 use serde::Serialize;
 
 use crate::database::{self, DbState};
+use crate::platforms::codex::metadata;
 use crate::platforms::{
     self, content_entries_to_matches, SessionAgentGroup, SessionDetail, SessionKey,
     SessionListItem, SessionListResult,
@@ -83,6 +84,8 @@ pub struct SessionListResponse {
     pub items: Vec<SessionListItem>,
     pub search_index: SearchIndexStatus,
     pub hidden_empty: usize,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub codex_metadata: HashMap<String, metadata::Metadata>,
 }
 
 #[derive(Debug, Default)]
@@ -208,7 +211,8 @@ fn dashboard_platform_summary(
         Some(&summary_cache),
     );
     let total = result.total;
-    let items = result.items;
+    let mut items = result.items;
+    metadata::decorate(platform_name, settings, &mut items);
     eprintln!(
         "[perf] dashboard({platform_name}) list ({total} active): {:?}",
         tp.elapsed()
@@ -298,17 +302,21 @@ pub fn session_list(
                 keep
             });
         }
+        let mut codex_metadata = metadata::decorate(platform, settings, &mut all_items);
         let mut matched_keys = HashSet::new();
         let mut filtered: Vec<SessionListItem> = all_items
             .iter()
             .cloned()
             .into_iter()
             .filter_map(|item| {
+                let native = codex_metadata.get(&item.session_key);
                 let title_match = [
                     item.display_title.as_str(),
                     item.preview.as_str(),
                     item.cwd.as_str(),
                     item.session_id.as_str(),
+                    native.and_then(|m| m.title.as_deref()).unwrap_or_default(),
+                    native.and_then(|m| m.project_name.as_deref()).unwrap_or_default(),
                 ]
                 .join(" ")
                 .to_lowercase()
@@ -372,12 +380,17 @@ pub fn session_list(
             .unwrap_or(SEARCH_PAGE_SIZE)
             .clamp(1, SEARCH_PAGE_SIZE_MAX);
         let end = (start + page_size).min(total);
-        let items = filtered.drain(start..end).collect();
+        let items: Vec<_> = filtered.drain(start..end).collect();
+        if !codex_metadata.is_empty() {
+            let visible: HashSet<_> = session_tree_keys(&items).into_iter().collect();
+            codex_metadata.retain(|key, _| visible.contains(key));
+        }
 
         let search_index = schedule_content_index_warmup(settings, platform, &db.db_path);
 
         eprintln!("[perf] session_list({platform}) total: {:?}", t0.elapsed());
         Ok(SessionListResponse {
+            codex_metadata,
             total,
             items,
             search_index,
@@ -387,7 +400,7 @@ pub fn session_list(
         let t1 = Instant::now();
         // For non-search: load enough to fill the page after filtering
         let summary_cache = database::SessionSummaryCache::new(&db.conn);
-        let (page_result, hidden_empty) = list_sessions_page(
+        let (mut page_result, hidden_empty) = list_sessions_page(
             adapter.as_ref(),
             &aliases,
             limit,
@@ -406,6 +419,7 @@ pub fn session_list(
         eprintln!("[perf] session_list({platform}) total: {:?}", t0.elapsed());
         let search_index = schedule_content_index_warmup(settings, platform, &db.db_path);
         Ok(SessionListResponse {
+            codex_metadata: metadata::decorate(platform, settings, &mut page_result.items),
             total: page_result.total,
             items: page_result.items,
             search_index,
